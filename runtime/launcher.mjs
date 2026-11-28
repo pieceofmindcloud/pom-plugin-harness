@@ -122,7 +122,9 @@ export function privateEnv(options) {
   const platform = options.platform ?? process.platform;
   const windows = platform === "win32";
   const paths = windows ? path.win32 : path.posix;
-  const keep = ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"];
+  // TMPDIR too: under the POM sandbox `/tmp` is out of reach and the host
+  // points TMPDIR at the plugin's own folder (pi's jiti cache writes there).
+  const keep = ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"];
   const result = {};
   for (const name of keep) if (options.base[name] !== undefined) result[name] = options.base[name];
   const systemRoot = options.base.SYSTEMROOT ?? options.base.SystemRoot ?? "C:\\Windows";

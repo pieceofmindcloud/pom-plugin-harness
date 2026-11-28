@@ -328,6 +328,8 @@ export async function detectHostAgents({ platform, home, pathEnv, nodeBin, exclu
     for (const version of readdirSync(nvm)) dirs.push(join(nvm, version, "bin"));
   }
   const commandEnv = { PATH: pathEnv ?? "", HOME: home };
+  // Under the POM sandbox `/tmp` is out of reach; TMPDIR is the plugin's own.
+  if (baseEnv.TMPDIR) commandEnv.TMPDIR = baseEnv.TMPDIR;
   if (platform === "win32") {
     commandEnv.USERPROFILE = home;
     for (const key of ["SystemRoot", "SYSTEMROOT", "ComSpec", "COMSPEC", "TEMP", "TMP"]) {
