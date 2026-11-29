@@ -73,6 +73,7 @@ const token = randomBytes(32).toString("base64url");
 /** What the agents' notify_user/ask_user present to `/agent-tools/*`: never the plugin token. */
 const agentToken = randomBytes(32).toString("base64url");
 const AGENT_TOKEN_HEADER = "x-harness-agent-token";
+const ROUTE_HERDR_MS = 7_000;
 const AGENT_POLL_MS = Number(env.HARNESS_POM_AGENT_POLL_MS || 2_000);
 const agentsManifestPath = join(here, "agents.json");
 const npmCli = join(here, "npm", "bin", "npm-cli.js");
@@ -468,10 +469,11 @@ function followPomModels(initial, onChange) {
 
 // --- herdr ------------------------------------------------------------------
 
-function herdr(runEnv, args) {
+/** `timeoutMs` overrides the default; tool routes pass ROUTE_HERDR_MS. */
+function herdr(runEnv, args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const timeout = args[0] === "pane" && args[1] === "wait-output" ? 130_000 :
-      args[0] === "agent" && args[1] === "start" ? 90_000 : 60_000;
+    const timeout = timeoutMs ?? (args[0] === "pane" && args[1] === "wait-output" ? 130_000 :
+      args[0] === "agent" && args[1] === "start" ? 90_000 : 60_000);
     execFile(herdrBin, args, { env: runEnv, cwd: home, timeout }, (error, stdout, stderr) => {
       if (error) reject(new Error(`herdr ${args.join(" ")}: ${stderr.trim() || error.message}`));
       else resolve(stdout);
@@ -479,8 +481,8 @@ function herdr(runEnv, args) {
   });
 }
 
-async function herdrJson(runEnv, args) {
-  const reply = JSON.parse(await herdr(runEnv, args));
+async function herdrJson(runEnv, args, timeoutMs) {
+  const reply = JSON.parse(await herdr(runEnv, args, timeoutMs));
   if (reply.error) throw new Error(`herdr ${args.join(" ")}: ${reply.error.message}`);
   return reply.result;
 }
@@ -580,10 +582,10 @@ export function piTab(tabs, workspaceId) {
  * starting its shell (PowerShell on Windows is slow): wait for herdr to
  * recognize it before handing it the agent command.
  */
-async function startAgent(runEnv, kind, pane) {
+async function startAgent(runEnv, kind, pane, name = kind) {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await herdrJson(runEnv, ["agent", "start", kind, "--kind", kind, "--pane", pane, "--timeout", "60000"]);
+      await herdrJson(runEnv, ["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000"]);
       return;
     } catch (error) {
       if (!(error instanceof Error) || !error.message.includes("agent_pane_busy") || attempt >= 19) throw error;
@@ -657,8 +659,11 @@ function startTerminalServer(runEnv) {
   const sockets = new WebSocketServer({ noServer: true });
   const httpServer = http.createServer(async (request, response) => {
     const url = new URL(request.url, "http://terminal.invalid");
+    // An agent started through the tools presents its own per-pane token,
+    // which names the caller; the shared agent token is the plugin's pi tab.
+    const paneAgent = agentRegistry?.agentForToken(request.headers[AGENT_TOKEN_HEADER]);
     const scope = tokenMatches(request.headers[TOKEN_HEADER]) ? "plugin"
-      : secretMatches(request.headers[AGENT_TOKEN_HEADER], agentToken) ? "agent" : undefined;
+      : paneAgent || secretMatches(request.headers[AGENT_TOKEN_HEADER], agentToken) ? "agent" : undefined;
     if (scope && agentRegistry && (url.pathname.startsWith("/tools/") || url.pathname.startsWith("/agent-tools/") || url.pathname === "/notifications/answer")) {
       let body;
       try {
@@ -667,7 +672,7 @@ function startTerminalServer(runEnv) {
         response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
         return;
       }
-      const reply = await routeAgents(agentRegistry, request.method, url, body, scope);
+      const reply = await routeAgents(agentRegistry, request.method, url, body, scope, paneAgent);
       if (reply) {
         response.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.body));
         return;
@@ -1041,11 +1046,24 @@ function startAgentRegistry(runEnv) {
       const tab = await herdrJson(runEnv, ["tab", "create", "--workspace", pom.workspace_id, "--cwd", workspace, "--label", label, "--no-focus"]);
       return { tab: tab.tab?.tab_id ?? tab.tab_id, pane: tab.root_pane.pane_id };
     },
-    startAgent: (kind, name, pane) => herdrJson(runEnv, ["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000"]),
-    prompt: (pane, text) => herdrJson(runEnv, ["agent", "prompt", pane, text]),
-    readPane: async (pane) => paneText(await herdr(runEnv, ["pane", "read", pane, "--source", "recent", "--lines", "1000"])),
-    focusTab: (tab) => herdrJson(runEnv, ["tab", "focus", tab]),
-    closeTab: (tab) => herdr(runEnv, ["tab", "close", tab]),
+    // The pane's shell gets the agent's own token before the agent starts, so
+    // its notify_user/ask_user calls name it (herdr has no per-pane env).
+    async startAgent(kind, name, pane, agentPaneToken) {
+      const command = isWindows ? `$env:HARNESS_AGENT_TOKEN="${agentPaneToken}"; cls` : ` export HARNESS_AGENT_TOKEN=${agentPaneToken}; clear`;
+      await herdr(runEnv, ["pane", "run", pane, command]);
+      await startAgent(runEnv, kind, pane, name);
+    },
+    async exitCode(pane) {
+      const reply = await herdrJson(runEnv, ["pane", "get", pane]).catch(() => undefined);
+      const code = reply?.pane?.exit_code ?? reply?.exit_code;
+      return Number.isInteger(code) ? code : undefined;
+    },
+    // A tool call answers within 10 s: the herdr calls a tool route makes
+    // give up after ROUTE_HERDR_MS (the start runs in the background).
+    prompt: (pane, text) => herdrJson(runEnv, ["agent", "prompt", pane, text], ROUTE_HERDR_MS),
+    readPane: async (pane) => paneText(await herdr(runEnv, ["pane", "read", pane, "--source", "recent", "--lines", "1000"], ROUTE_HERDR_MS)),
+    focusTab: (tab) => herdrJson(runEnv, ["tab", "focus", tab], ROUTE_HERDR_MS),
+    closeTab: (tab) => herdr(runEnv, ["tab", "close", tab], ROUTE_HERDR_MS),
   };
   const registry = createAgentRegistry({ ops, postEvent: postPluginEvent, log });
   let polling = false;
@@ -1086,6 +1104,8 @@ function writeIfDifferent(path, text) {
 
 function writeAgentToolsEndpoint(port) {
   writeFileSync(agentToolsEndpointPath, `${JSON.stringify({ url: `http://127.0.0.1:${port}`, token: agentToken })}\n`, { mode: 0o600 });
+  // `mode` only applies when the file is created.
+  chmodSync(agentToolsEndpointPath, 0o600);
 }
 
 // --- Main -------------------------------------------------------------------

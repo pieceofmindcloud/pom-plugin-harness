@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 // Coding agents run on request (the plugin's MCP tools) and the tools those
 // agents get to reach the operator (notify_user, ask_user).
 //
@@ -19,7 +21,13 @@ export const AGENT_KINDS = ["pi", "opencode"];
 const SETTLED = new Set(["idle", "done"]);
 /** One long-poll of `ask`/`answer`: well under any HTTP client's own timeout. */
 export const ASK_POLL_MS = 100_000;
-const MAX_OUTPUT_CHARS = 200_000;
+const MAX_OUTPUT_CHARS = 100_000;
+/** start_agent errors before the node's 120 s limit for one tool call. */
+export const START_DEADLINE_MS = 100_000;
+/** How long the operator's notice for an ask_user stays open. */
+export const ASK_EXPIRES_S = 3600;
+/** notify_user + ask_user calls one agent may make per minute. */
+export const AGENT_CALLS_PER_MINUTE = 6;
 
 export class AgentError extends Error {
   constructor(status, message) {
@@ -55,13 +63,48 @@ export function askActions(options) {
   });
 }
 
-export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs = ASK_POLL_MS }) {
+function deadline(work, ms) {
+  let timer;
+  return Promise.race([
+    work.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer from herdr after ${Math.round(ms / 1000)} s`)), ms);
+    }),
+  ]);
+}
+
+/** The caller of the shared token: the plugin's own pi tab, not a started agent. */
+const SHARED_CALLER = { id: "harness", name: "agent" };
+
+export function createAgentRegistry({
+  ops,
+  postEvent,
+  log = () => {},
+  askPollMs = ASK_POLL_MS,
+  startDeadlineMs = START_DEADLINE_MS,
+  newToken = () => randomBytes(32).toString("base64url"),
+  now = () => Date.now(),
+}) {
   const agents = new Map();
-  /** notice_id -> { options, answer?, waiters: Set<fn> } */
+  /** notice_id -> { actions, agentId, droppedAt, answer?, waiters: Set<fn> } */
   const questions = new Map();
+  /** caller id -> timestamps of its recent notify_user/ask_user calls */
+  const calls = new Map();
   let counter = 0;
 
-  const byPane = (pane) => [...agents.values()].find((agent) => agent.pane === pane);
+  const limit = (caller) => {
+    const recent = (calls.get(caller.id) ?? []).filter((at) => now() - at < 60_000);
+    if (recent.length >= AGENT_CALLS_PER_MINUTE) throw new AgentError(429, "too many notify_user/ask_user calls; wait a minute");
+    recent.push(now());
+    calls.set(caller.id, recent);
+  };
+  // A question whose agent went away (no answer, nobody polling) is dropped
+  // ten minutes after its notice expired.
+  const sweep = () => {
+    for (const [id, question] of questions) if (now() > question.droppedAt) questions.delete(id);
+  };
+  const openQuestions = (agentId) => [...questions.values()].some((question) => question.agentId === agentId && !question.answer);
+
   const get = (id) => {
     const agent = agents.get(String(id ?? ""));
     if (!agent) throw new AgentError(404, `no agent ${id}`);
@@ -77,9 +120,13 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
       return undefined;
     }
   };
-  const fromPane = (pane) => byPane(pane) ?? { id: pane ? `pane:${pane}` : "unknown", name: "agent", pane };
 
   return {
+    /** The started agent a per-pane token belongs to, or undefined. */
+    agentForToken(token) {
+      return typeof token === "string" ? [...agents.values()].find((agent) => agent.token === token) : undefined;
+    },
+
     list() {
       return { agents: [...agents.values()].map(describe) };
     },
@@ -90,38 +137,65 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
       counter += 1;
       const id = `${kind}-${counter}`;
       const label = agentLabel(kind, name, counter);
-      const { tab, pane } = await ops.createTab(label);
-      const agent = { id, name: label, kind, tab, pane, status: "starting", startedAt: new Date().toISOString(), notified: false, seen: false };
+      const agent = { id, name: label, kind, tab: undefined, pane: undefined, token: newToken(), status: "starting", startedAt: new Date().toISOString(), notified: false, seen: false, sawWorking: false };
       agents.set(id, agent);
-      try {
-        await ops.startAgent(kind, id, pane);
-        await ops.prompt(pane, task);
-        agent.status = "working";
-      } catch (error) {
-        agent.status = "failed";
-        await send("agent.failed", agent, error.message, { title: `${label} failed to start`, body: error.message, level: "error" });
-        throw new AgentError(502, `could not start ${kind}: ${error.message}`);
-      }
+      // A tool call must answer within seconds (the plugin host serves one
+      // request at a time): the tab and the agent start in the background,
+      // the status goes from `starting` to `working`, or `failed` with an event.
+      agent.started = (async () => {
+        try {
+          await deadline((async () => {
+            const { tab, pane } = await ops.createTab(label);
+            agent.tab = tab;
+            agent.pane = pane;
+            if (!agents.has(id)) return;
+            await ops.startAgent(kind, id, pane, agent.token);
+            await ops.prompt(pane, task);
+          })(), startDeadlineMs);
+          if (!agents.has(id)) {
+            if (agent.tab) await ops.closeTab(agent.tab).catch(() => {});
+            return;
+          }
+          agent.status = "working";
+        } catch (error) {
+          agent.status = "failed";
+          agent.error = error.message;
+          log(`could not start ${kind}: ${error.message}`);
+          await send("agent.failed", agent, error.message, { title: `${label} failed to start`, body: error.message, level: "error" });
+        }
+      })();
       return describe(agent);
+    },
+
+    /** Resolves once a `start` finished in the background (tests, logs). */
+    whenStarted(id) {
+      return get(id).started;
     },
 
     async message(id, text) {
       const agent = get(id);
       if (typeof text !== "string" || !text.trim()) throw new AgentError(400, "text is required");
+      if (agent.status === "exited" || agent.status === "failed" || agent.status === "starting") throw new AgentError(409, `agent ${agent.id} is ${agent.status}`);
       await ops.prompt(agent.pane, text);
       agent.status = "working";
       agent.notified = false;
+      agent.sawWorking = false;
       return { status: "sent", agent: agent.id };
     },
 
     async read(id, since) {
       const agent = get(id);
+      if (agent.status === "exited" || agent.status === "failed") {
+        return { status: agent.status, output: agent.status === "exited" ? "the agent exited" : `the agent failed${agent.error ? `: ${agent.error}` : ""}`, cursor: Number.isInteger(since) ? since : 0 };
+      }
+      if (agent.status === "starting") return { status: "starting", output: "", cursor: 0 };
       const output = await ops.readPane(agent.pane);
       return { status: agent.status, ...outputSince(output, since === undefined ? undefined : Number(since)) };
     },
 
     async focus(id) {
       const agent = get(id);
+      if (!agent.tab) throw new AgentError(409, `agent ${agent.id} is still starting`);
       await ops.focusTab(agent.tab);
       return { status: "focused", agent: agent.id };
     },
@@ -129,7 +203,8 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
     async stop(id) {
       const agent = get(id);
       agents.delete(agent.id);
-      await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
+      // Still starting: the background start closes the tab once it exists.
+      if (agent.tab) await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
       return { status: "stopped", agent: agent.id };
     },
 
@@ -141,16 +216,29 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
         const previous = agent.status;
         if (state === undefined) {
           if (!agent.seen) continue;
-          agent.status = "exited";
-          await send("agent.finished", agent, "the agent exited", { title: `${agent.name} exited`, level: "info" });
+          const code = await Promise.resolve(ops.exitCode?.(agent.pane)).catch(() => undefined);
+          if (Number.isInteger(code) && code !== 0) {
+            agent.status = "failed";
+            await send("agent.failed", agent, `the agent exited with code ${code}`, { title: `${agent.name} failed`, body: `exit code ${code}`, level: "error" });
+          } else {
+            agent.status = "exited";
+            await send("agent.finished", agent, "the agent exited", { title: `${agent.name} exited`, level: "info" });
+          }
           continue;
         }
         agent.seen = true;
+        if (state === "working" || state === "blocked") agent.sawWorking = true;
         if (state === previous) continue;
         if (state === "blocked") {
           agent.status = "blocked";
-          await send("agent.needs_input", agent, "the agent waits for an answer", { title: `${agent.name} needs input`, level: "warning" });
+          // ask_user already put a notice in front of the operator.
+          if (!openQuestions(agent.id)) {
+            await send("agent.needs_input", agent, "the agent waits for an answer", { title: `${agent.name} needs input`, level: "warning" });
+          }
         } else if (SETTLED.has(state) && (previous === "working" || previous === "blocked")) {
+          // Only a turn herdr saw running after the last prompt is finished:
+          // right after a prompt herdr may still report the previous idle.
+          if (!agent.sawWorking) continue;
           agent.status = "idle";
           const notify = agent.notified ? undefined : { title: `${agent.name} finished`, level: "info" };
           await send("agent.finished", agent, "the agent finished its turn", notify);
@@ -163,10 +251,14 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
       }
     },
 
-    /** `notify_user` called by an agent in `pane`. */
-    async notifyFromAgent({ pane, title, body, level } = {}) {
+    /**
+     * `notify_user` from `caller`: the agent its per-pane token names, or
+     * undefined for the shared token. The pane is never taken from the body.
+     */
+    async notifyFromAgent(caller, { title, body, level } = {}) {
       if (typeof title !== "string" || !title.trim()) throw new AgentError(400, "title is required");
-      const agent = fromPane(pane);
+      const agent = caller ?? SHARED_CALLER;
+      limit(agent);
       if (agents.has(agent.id)) agent.notified = true;
       const notify = { title: title.slice(0, 120), ...(typeof body === "string" && { body: body.slice(0, 2000) }), ...(["info", "warning", "error"].includes(level) && { level }) };
       await send("agent.notify", agent, notify.title, notify);
@@ -174,19 +266,21 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
     },
 
     /** `ask_user` called by an agent in `pane`: posts the notice, then waits like `answer`. */
-    async ask({ pane, question, options } = {}) {
+    async ask(caller, { question, options } = {}) {
       if (typeof question !== "string" || !question.trim()) throw new AgentError(400, "question is required");
       const actions = askActions(options);
-      const agent = fromPane(pane);
+      const agent = caller ?? SHARED_CALLER;
+      limit(agent);
+      sweep();
       const reply = await postEvent({
         type: "agent.needs_input",
         payload: { agent: agent.id, name: agent.name, summary: question.slice(0, 500) },
-        notify: { title: `${agent.name} asks`, body: question.slice(0, 2000), level: "warning", actions },
+        notify: { title: `${agent.name} asks`, body: question.slice(0, 2000), level: "warning", actions, expires_in_s: ASK_EXPIRES_S },
       });
       const noticeId = reply?.notice_id;
       if (!noticeId) throw new AgentError(502, "the POM returned no notice_id");
-      questions.set(noticeId, { actions, answer: undefined, waiters: new Set() });
-      return this.answer(noticeId);
+      questions.set(noticeId, { actions, agentId: agent.id, droppedAt: now() + (ASK_EXPIRES_S + 600) * 1000, answer: undefined, waiters: new Set() });
+      return this.answer(caller, noticeId);
     },
 
     /**
@@ -194,9 +288,10 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
      * `{status: "answered", option}`, `{status: "expired"}`, or
      * `{status: "waiting", notice_id}` (call again).
      */
-    answer(noticeId) {
+    answer(caller, noticeId) {
+      sweep();
       const question = questions.get(noticeId);
-      if (!question) return Promise.reject(new AgentError(404, `no question ${noticeId}`));
+      if (!question || question.agentId !== (caller ?? SHARED_CALLER).id) return Promise.reject(new AgentError(404, `no question ${noticeId}`));
       const settle = () => {
         questions.delete(noticeId);
         return question.answer;
@@ -237,10 +332,11 @@ export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs 
  * Plugin token: `GET/POST /tools/agents`, `POST /tools/agents/:id/message`,
  * `GET /tools/agents/:id/output?since=`, `POST /tools/agents/:id/focus`,
  * `DELETE /tools/agents/:id`, `POST /notifications/answer`.
- * Agent token: `POST /agent-tools/notify`, `POST /agent-tools/ask`,
+ * Agent token (`caller` is the agent a per-pane token names, undefined for
+ * the shared token): `POST /agent-tools/notify`, `POST /agent-tools/ask`,
  * `GET /agent-tools/answer?notice_id=`.
  */
-export async function routeAgents(registry, method, url, body, scope) {
+export async function routeAgents(registry, method, url, body, scope, caller) {
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   const run = async (work) => {
     try {
@@ -267,9 +363,9 @@ export async function routeAgents(registry, method, url, body, scope) {
     return undefined;
   }
   if (scope === "agent" && parts[0] === "agent-tools") {
-    if (parts[1] === "notify" && method === "POST") return run(() => registry.notifyFromAgent(body ?? {}));
-    if (parts[1] === "ask" && method === "POST") return run(() => registry.ask(body ?? {}));
-    if (parts[1] === "answer" && method === "GET") return run(() => registry.answer(url.searchParams.get("notice_id")));
+    if (parts[1] === "notify" && method === "POST") return run(() => registry.notifyFromAgent(caller, body ?? {}));
+    if (parts[1] === "ask" && method === "POST") return run(() => registry.ask(caller, body ?? {}));
+    if (parts[1] === "answer" && method === "GET") return run(() => registry.answer(caller, url.searchParams.get("notice_id")));
   }
   return undefined;
 }
@@ -311,7 +407,9 @@ export function agentToolsClientSource(endpointFile) {
   return `const ENDPOINT_FILE = ${JSON.stringify(endpointFile)};
 async function harnessCall(method, path, body) {
   const { readFileSync } = await import("node:fs");
-  const { url, token } = JSON.parse(readFileSync(ENDPOINT_FILE, "utf8"));
+  const endpoint = JSON.parse(readFileSync(ENDPOINT_FILE, "utf8"));
+  const url = endpoint.url;
+  const token = process.env.HARNESS_AGENT_TOKEN || endpoint.token;
   const response = await fetch(url + path, {
     method,
     headers: { "content-type": "application/json", "x-harness-agent-token": token },
@@ -322,12 +420,11 @@ async function harnessCall(method, path, body) {
   return reply;
 }
 async function runHarnessTool(name, args) {
-  const pane = process.env.HERDR_PANE_ID || "";
   if (name === "notify_user") {
-    await harnessCall("POST", "/agent-tools/notify", { ...args, pane });
+    await harnessCall("POST", "/agent-tools/notify", args);
     return "The person was notified.";
   }
-  let reply = await harnessCall("POST", "/agent-tools/ask", { ...args, pane });
+  let reply = await harnessCall("POST", "/agent-tools/ask", args);
   while (reply.status === "waiting") {
     reply = await harnessCall("GET", "/agent-tools/answer?notice_id=" + encodeURIComponent(reply.notice_id));
   }

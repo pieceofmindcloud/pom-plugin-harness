@@ -14,8 +14,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-/// Under the node's 120 s limit for one call.
-const CALL_TIMEOUT: Duration = Duration::from_secs(110);
+/// The node gives one tool call 10 s (the plugin host serves one IPC request
+/// at a time); the launcher keeps every tool route under about 8 s.
+const CALL_TIMEOUT: Duration = Duration::from_secs(9);
 /// The node takes at most 1 MiB of result.
 const MAX_REPLY_BYTES: usize = 1 << 20;
 
@@ -134,20 +135,32 @@ fn dechunk(body: &str) -> String {
     output
 }
 
+/// One MCP text block, cut until the serialized result fits the node's 1 MiB
+/// (JSON escaping can grow the text up to six times).
 fn text_result(text: String, is_error: bool) -> Value {
+    let build = |text: &str| {
+        let mut result = json!({"content": [{"type": "text", "text": text}]});
+        if is_error {
+            result["is_error"] = json!(true);
+        }
+        result
+    };
     let mut text = text;
-    if text.len() > MAX_REPLY_BYTES - 1024 {
-        let mut cut = MAX_REPLY_BYTES - 1024;
+    loop {
+        let result = build(&text);
+        let size = result.to_string().len();
+        if size <= MAX_REPLY_BYTES - 1024 {
+            return result;
+        }
+        // Shrink in proportion to the overshoot; escaping is roughly uniform.
+        let mut cut =
+            (text.len() as u128 * (MAX_REPLY_BYTES - 1024) as u128 / size as u128) as usize;
+        cut = cut.min(text.len() * 9 / 10);
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
         text.truncate(cut);
     }
-    let mut result = json!({"content": [{"type": "text", "text": text}]});
-    if is_error {
-        result["is_error"] = json!(true);
-    }
-    result
 }
 
 /// `rpc.tools.call {params: {name, arguments}}` against the launcher on `port`.
@@ -268,6 +281,13 @@ mod tests {
         }
         assert!(route("nope", &json!({})).is_err());
         assert!(route("stop_agent", &json!({})).is_err());
+    }
+
+    #[test]
+    fn the_result_fits_one_mib_after_json_escaping() {
+        let result = text_result("\u{1}".repeat(400_000), false);
+        assert!(result.to_string().len() <= MAX_REPLY_BYTES);
+        assert!(!result["content"][0]["text"].as_str().unwrap().is_empty());
     }
 
     #[test]

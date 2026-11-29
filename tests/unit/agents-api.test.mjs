@@ -17,10 +17,12 @@ import {
 function fakeHerdr() {
   const calls = [];
   const panes = new Map();
+  const tokens = new Map();
   let next = 0;
   return {
     calls,
     panes,
+    tokens,
     ops: {
       async createTab(label) {
         next += 1;
@@ -28,8 +30,9 @@ function fakeHerdr() {
         panes.set(`p${next}`, "");
         return { tab: `t${next}`, pane: `p${next}` };
       },
-      async startAgent(kind, name, pane) {
+      async startAgent(kind, name, pane, token) {
         calls.push(["startAgent", kind, name, pane]);
+        tokens.set(pane, token);
       },
       async prompt(pane, text) {
         calls.push(["prompt", pane, text]);
@@ -71,6 +74,9 @@ test("start then read returns the pane output", async () => {
   const { herdr, registry } = setup();
   const started = await registry.start({ kind: "pi", task: "fix the tests", name: "fixer" });
   assert.equal(started.name, "fixer");
+  assert.equal(started.status, "starting");
+  assert.deepEqual(await registry.read(started.id), { status: "starting", output: "", cursor: 0 });
+  await registry.whenStarted(started.id);
   assert.deepEqual(herdr.calls.slice(0, 2), [["createTab", "fixer"], ["startAgent", "pi", started.id, "p1"]]);
   herdr.panes.set("p1", "line one\nline two\n");
   const first = await registry.read(started.id);
@@ -84,6 +90,7 @@ test("start then read returns the pane output", async () => {
 test("send_message writes to the agent pane", async () => {
   const { herdr, registry } = setup();
   const { id } = await registry.start({ kind: "opencode", task: "first" });
+  await new Promise((resolve) => setImmediate(resolve));
   await registry.message(id, "now the docs");
   assert.deepEqual(herdr.calls.at(-1), ["prompt", "p1", "now the docs"]);
   await registry.focus(id);
@@ -93,6 +100,7 @@ test("send_message writes to the agent pane", async () => {
 test("stop removes the agent", async () => {
   const { herdr, registry } = setup();
   const { id } = await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
   await registry.stop(id);
   assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t1"]);
   assert.deepEqual(registry.list(), { agents: [] });
@@ -102,6 +110,7 @@ test("stop removes the agent", async () => {
 test("an exit posts agent.finished", async () => {
   const { events, registry } = setup();
   const { id } = await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
   await registry.observe(new Map([["p1", "working"]]));
   await registry.observe(new Map());
   assert.equal(events.length, 1);
@@ -111,14 +120,16 @@ test("an exit posts agent.finished", async () => {
 });
 
 test("a finished turn notifies only when the agent did not call notify_user", async () => {
-  const { events, registry } = setup();
+  const { herdr, events, registry } = setup();
   await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
   await registry.observe(new Map([["p1", "working"]]));
   await registry.observe(new Map([["p1", "idle"]]));
   assert.equal(events.at(-1).type, "agent.finished");
   assert.ok(events.at(-1).notify);
   await registry.message("pi-1", "again");
-  await registry.notifyFromAgent({ pane: "p1", title: "done" });
+  await registry.notifyFromAgent(registry.agentForToken(herdr.tokens.get("p1")), { title: "done" });
+  await registry.observe(new Map([["p1", "working"]]));
   await registry.observe(new Map([["p1", "idle"]]));
   assert.equal(events.at(-1).type, "agent.finished");
   assert.equal(events.at(-1).notify, undefined);
@@ -127,6 +138,7 @@ test("a finished turn notifies only when the agent did not call notify_user", as
 test("needs_input carries notify", async () => {
   const { events, registry } = setup();
   await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
   await registry.observe(new Map([["p1", "blocked"]]));
   assert.equal(events[0].type, "agent.needs_input");
   assert.equal(events[0].notify.level, "warning");
@@ -137,14 +149,16 @@ test("a failed start posts agent.failed with notify", async () => {
   herdr.ops.startAgent = async () => {
     throw new Error("agent_not_ready");
   };
-  await assert.rejects(registry.start({ kind: "pi", task: "x" }), /agent_not_ready/);
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await registry.whenStarted(id);
+  assert.match((await registry.read(id)).output, /agent_not_ready/);
   assert.equal(events[0].type, "agent.failed");
   assert.equal(events[0].notify.level, "error");
 });
 
 test("ask_user returns the option the operator clicked", async () => {
   const { events, registry } = setup();
-  const pending = registry.ask({ pane: "p9", question: "Merge it?", options: ["Yes", "No"] });
+  const pending = registry.ask(undefined, { question: "Merge it?", options: ["Yes", "No"] });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(events[0].type, "agent.needs_input");
   assert.deepEqual(events[0].notify.actions, [{ id: "opt_1", label: "Yes" }, { id: "opt_2", label: "No" }]);
@@ -154,7 +168,7 @@ test("ask_user returns the option the operator clicked", async () => {
 
 test("ask_user returns expired after the notice expires", async () => {
   const { registry } = setup();
-  const pending = registry.ask({ question: "Go?", options: ["Go"] });
+  const pending = registry.ask(undefined, { question: "Go?", options: ["Go"] });
   await new Promise((resolve) => setImmediate(resolve));
   registry.deliverAnswer({ notice_id: "n1", action: "expired" });
   assert.deepEqual(await pending, { status: "expired" });
@@ -162,10 +176,10 @@ test("ask_user returns expired after the notice expires", async () => {
 
 test("ask_user answers waiting after one poll, then the answer on the next call", async () => {
   const { registry } = setup({ askPollMs: 20 });
-  const first = await registry.ask({ question: "Go?", options: ["Go"] });
+  const first = await registry.ask(undefined, { question: "Go?", options: ["Go"] });
   assert.deepEqual(first, { status: "waiting", notice_id: "n1" });
   registry.deliverAnswer({ notice_id: "n1", action: "opt_1" });
-  assert.deepEqual(await registry.answer("n1"), { status: "answered", option: "Go" });
+  assert.deepEqual(await registry.answer(undefined, "n1"), { status: "answered", option: "Go" });
 });
 
 test("routes map to the registry and keep the two tokens apart", async () => {
@@ -198,8 +212,9 @@ async function agentServer(registry) {
   const server = http.createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
-    if (request.headers["x-harness-agent-token"] !== token) return response.writeHead(401).end();
-    const reply = await routeAgents(registry, request.method, new URL(request.url, "http://x"), raw ? JSON.parse(raw) : undefined, "agent");
+    const caller = registry.agentForToken(request.headers["x-harness-agent-token"]);
+    if (!caller && request.headers["x-harness-agent-token"] !== token) return response.writeHead(401).end();
+    const reply = await routeAgents(registry, request.method, new URL(request.url, "http://x"), raw ? JSON.parse(raw) : undefined, "agent", caller);
     response.writeHead(reply?.status ?? 404, { "content-type": "application/json" }).end(JSON.stringify(reply?.body ?? {}));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -210,12 +225,13 @@ async function agentServer(registry) {
 }
 
 test("notify_user from an agent posts an event with notify", async () => {
-  const { events, registry } = setup();
+  const { herdr, events, registry } = setup();
   await registry.start({ kind: "opencode", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
   const { server, dir, endpoint } = await agentServer(registry);
   const script = join(dir, "mcp.mjs");
   writeFileSync(script, mcpServerSource(endpoint));
-  const child = spawn(process.execPath, [script], { env: { ...process.env, HERDR_PANE_ID: "p1" }, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [script], { env: { ...process.env, HERDR_PANE_ID: "p9", HARNESS_AGENT_TOKEN: herdr.tokens.get("p1") }, stdio: ["pipe", "pipe", "inherit"] });
   const replies = [];
   let buffer = "";
   child.stdout.on("data", (chunk) => {
@@ -255,4 +271,114 @@ test("the pi extension registers both tools and ask_user waits for the answer", 
   const result = await pending;
   server.close();
   assert.equal(result.content[0].text, "Yes");
+});
+
+test("a settle right after a prompt is not a finished turn until herdr saw it working", async () => {
+  const { events, registry } = setup();
+  await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.observe(new Map([["p1", "idle"]]));
+  assert.equal(events.length, 0);
+  await registry.observe(new Map([["p1", "working"]]));
+  await registry.observe(new Map([["p1", "idle"]]));
+  assert.equal(events.at(-1).type, "agent.finished");
+  await registry.message("pi-1", "more");
+  const count = events.length;
+  await registry.observe(new Map([["p1", "idle"]]));
+  assert.equal(events.length, count);
+});
+
+test("a pane blocked on ask_user does not post a second notice", async () => {
+  const { herdr, events, registry } = setup();
+  await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const caller = registry.agentForToken(herdr.tokens.get("p1"));
+  const pending = registry.ask(caller, { question: "Go?", options: ["Go"] });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.observe(new Map([["p1", "blocked"]]));
+  assert.equal(events.filter((event) => event.type === "agent.needs_input").length, 1);
+  registry.deliverAnswer({ notice_id: "n1", action: "opt_1" });
+  await pending;
+  await registry.observe(new Map([["p1", "working"]]));
+  await registry.observe(new Map([["p1", "blocked"]]));
+  assert.equal(events.filter((event) => event.type === "agent.needs_input").length, 2);
+});
+
+test("the caller is the agent its per-pane token names, never the body", async () => {
+  const { herdr, events, registry } = setup();
+  await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.start({ kind: "opencode", task: "y" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const url = new URL("http://x/agent-tools/notify");
+  const caller = registry.agentForToken(herdr.tokens.get("p2"));
+  assert.equal(caller.id, "opencode-2");
+  assert.equal(registry.agentForToken("forged"), undefined);
+  await routeAgents(registry, "POST", url, { title: "hi", pane: "p1" }, "agent", caller);
+  assert.equal(events.at(-1).payload.agent, "opencode-2");
+  // Another agent cannot collect this agent's answer.
+  const pending = registry.ask(caller, { question: "Go?", options: ["Go"] });
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(registry.answer(registry.agentForToken(herdr.tokens.get("p1")), "n1"), /no question/);
+  registry.deliverAnswer({ notice_id: "n1", action: "opt_1" });
+  await pending;
+});
+
+test("notify_user and ask_user are limited to six calls a minute per agent", async () => {
+  let clock = 0;
+  const { herdr, registry } = setup({ now: () => clock });
+  await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const caller = registry.agentForToken(herdr.tokens.get("p1"));
+  for (let index = 0; index < 6; index += 1) await registry.notifyFromAgent(caller, { title: "t" });
+  const url = new URL("http://x/agent-tools/notify");
+  assert.equal((await routeAgents(registry, "POST", url, { title: "t" }, "agent", caller)).status, 429);
+  assert.equal((await routeAgents(registry, "POST", url, { title: "t" }, "agent", undefined)).status, 200);
+  clock += 61_000;
+  assert.equal((await routeAgents(registry, "POST", url, { title: "t" }, "agent", caller)).status, 200);
+});
+
+test("a question nobody collects is dropped ten minutes after its notice expires", async () => {
+  let clock = 0;
+  const { registry } = setup({ now: () => clock, askPollMs: 5 });
+  assert.equal((await registry.ask(undefined, { question: "Go?", options: ["Go"] })).status, "waiting");
+  clock += (3600 + 601) * 1000;
+  await assert.rejects(registry.answer(undefined, "n1"), /no question/);
+});
+
+test("start_agent fails before the node's time limit when herdr hangs", async () => {
+  const { herdr, events, registry } = setup({ startDeadlineMs: 20 });
+  herdr.ops.startAgent = () => new Promise(() => {});
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await registry.whenStarted(id);
+  assert.match((await registry.read(id)).output, /no answer from herdr/);
+  assert.equal(events[0].type, "agent.failed");
+});
+
+test("an exited agent reads cleanly and a non-zero exit posts agent.failed", async () => {
+  const { herdr, events, registry } = setup();
+  herdr.ops.exitCode = async (pane) => (pane === "p2" ? 3 : 0);
+  await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.start({ kind: "pi", task: "y" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.observe(new Map([["p1", "working"], ["p2", "working"]]));
+  await registry.observe(new Map());
+  assert.deepEqual(await registry.read("pi-1", 4), { status: "exited", output: "the agent exited", cursor: 4 });
+  assert.equal(events.find((event) => event.payload.agent === "pi-2").type, "agent.failed");
+  await assert.rejects(registry.message("pi-1", "x"), /exited/);
+});
+
+test("start_agent answers at once and a stop while starting closes the tab later", async () => {
+  const { herdr, registry } = setup();
+  let release;
+  herdr.ops.createTab = () => new Promise((resolve) => (release = () => resolve({ tab: "t7", pane: "p7" })));
+  const started = await registry.start({ kind: "pi", task: "x" });
+  assert.equal(started.status, "starting");
+  await assert.rejects(registry.message(started.id, "hi"), /starting/);
+  const done = registry.whenStarted(started.id);
+  await registry.stop(started.id);
+  release();
+  await done;
+  assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t7"]);
 });
