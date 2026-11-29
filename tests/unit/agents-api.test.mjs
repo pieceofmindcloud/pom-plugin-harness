@@ -10,6 +10,7 @@ import {
   mcpServerSource,
   outputSince,
   redactTokens,
+  tokenSetup,
   piExtensionSource,
   routeAgents,
   withHarnessMcp,
@@ -320,8 +321,8 @@ test("the caller is the agent its per-pane token names, never the body", async (
   // Another agent cannot collect this agent's answer.
   const pending = registry.ask(caller, { question: "Go?", options: ["Go"] });
   await new Promise((resolve) => setImmediate(resolve));
-  await assert.rejects(registry.answer(registry.agentForToken(herdr.tokens.get("p1")), "n1"), /no question/);
-  registry.deliverAnswer({ notice_id: "n1", action: "opt_1" });
+  await assert.rejects(registry.answer(registry.agentForToken(herdr.tokens.get("p1")), "n2"), /no question/);
+  assert.equal(registry.deliverAnswer({ notice_id: "n2", action: "opt_1" }), true);
   await pending;
 });
 
@@ -422,4 +423,38 @@ test("read_agent never shows an agent token", async () => {
   herdr.panes.set("p1", "$ env\nHARNESS_AGENT_TOKEN=abc123 HOME=/h\n");
   assert.equal((await registry.read(id)).output, "$ env\nHARNESS_AGENT_TOKEN=[redacted] HOME=/h");
   assert.equal(redactTokens("x HARNESS_AGENT_TOKEN='q'"), "x HARNESS_AGENT_TOKEN=[redacted]");
+});
+
+test("the token file path is quoted for each shell, quotes included", () => {
+  const posix = tokenSetup("/d/it's/a.txt", "tok", false);
+  assert.equal(posix.content, "tok\n");
+  assert.equal(posix.command, "HARNESS_AGENT_TOKEN=$(cat '/d/it'\\''s/a.txt'); export HARNESS_AGENT_TOKEN; rm -f '/d/it'\\''s/a.txt'; clear");
+  const windows = tokenSetup("C:\\it's\\a.txt", "tok", true);
+  assert.equal(windows.command, "$env:HARNESS_AGENT_TOKEN=(Get-Content -Raw 'C:\\it''s\\a.txt').Trim(); Remove-Item -Force 'C:\\it''s\\a.txt'; Clear-Host");
+  assert.doesNotMatch(windows.command + posix.command, /tok/);
+});
+
+test("the POSIX token command loads the token and deletes the file", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { existsSync, mkdirSync } = await import("node:fs");
+  const dir = join(mkdtempSync(join(tmpdir(), "harness-token-")), "it's here");
+  mkdirSync(dir);
+  const file = join(dir, "t.txt");
+  const setup = tokenSetup(file, "s3cret", false);
+  writeFileSync(file, setup.content);
+  const out = execFileSync("/bin/sh", ["-c", `${setup.command.replace("; clear", "")}; printf %s "$HARNESS_AGENT_TOKEN"`]).toString();
+  assert.equal(out, "s3cret");
+  assert.equal(existsSync(file), false);
+});
+
+test("a stop while starting closes an existing tab at once and drops the token file", async () => {
+  const { herdr, registry } = setup({ startDeadlineMs: 30 });
+  const cancelled = [];
+  herdr.ops.cancelStart = (pane) => cancelled.push(pane);
+  herdr.ops.startAgent = () => new Promise(() => {});
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.stop(id);
+  assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t1"]);
+  assert.deepEqual(cancelled, ["p1"]);
 });

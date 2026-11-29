@@ -38,7 +38,7 @@ import {
   parsePomModels,
   preferredModel,
 } from "./agents.mjs";
-import { createAgentRegistry, mcpServerSource, piExtensionSource, routeAgents, withHarnessMcp } from "./agents-api.mjs";
+import { createAgentRegistry, mcpServerSource, tokenSetup, piExtensionSource, routeAgents, withHarnessMcp } from "./agents-api.mjs";
 import { GOOSE_TAB, configureGoose, ensureGoose, gooseEnabled, installedPlugins, removeGooseCommand } from "./goose.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -980,6 +980,9 @@ function startGoose(runEnv, models) {
 
 const agentToolsEndpointPath = join(dataDir, "agent-tools.json");
 const agentToolsMcpPath = join(dataDir, "agent-tools-mcp.mjs");
+const agentEnvDir = join(dataDir, "agent-env");
+/** pane -> the token file its shell has not read yet */
+const pendingTokenFiles = new Map();
 let agentRegistry;
 
 function readJsonBody(request) {
@@ -1039,6 +1042,8 @@ export function agentStates(listed) {
 }
 
 function startAgentRegistry(runEnv) {
+  // Token files a previous run left behind (a start it never finished).
+  rmSync(agentEnvDir, { recursive: true, force: true });
   const ops = {
     async createTab(label) {
       const pom = await pomWorkspace(runEnv);
@@ -1049,21 +1054,29 @@ function startAgentRegistry(runEnv) {
     // The pane's shell gets the agent's own token before the agent starts, so
     // its notify_user/ask_user calls name it (herdr has no per-pane env).
     async startAgent(kind, name, pane, agentPaneToken) {
-      // The token is never typed into the pane: the shell sources a mode-600
+      // The token is never typed into the pane: the shell reads a mode-600
       // file and deletes it, so only the file's path shows on screen.
-      const dir = join(dataDir, "agent-env");
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const file = join(dir, `${randomBytes(12).toString("hex")}.${isWindows ? "ps1" : "sh"}`);
-      writeFileSync(file, isWindows ? `$env:HARNESS_AGENT_TOKEN="${agentPaneToken}"\r\n` : `export HARNESS_AGENT_TOKEN='${agentPaneToken}'\n`, { mode: 0o600 });
+      mkdirSync(agentEnvDir, { recursive: true, mode: 0o700 });
+      chmodSync(agentEnvDir, 0o700);
+      const file = join(agentEnvDir, `${randomBytes(12).toString("hex")}.txt`);
+      const setup = tokenSetup(file, agentPaneToken, isWindows);
+      writeFileSync(file, setup.content, { mode: 0o600 });
       chmodSync(file, 0o600);
-      const command = isWindows ? `. '${file}'; Remove-Item -Force '${file}'; cls` : `. '${file}'; rm -f '${file}'; clear`;
+      pendingTokenFiles.set(pane, file);
       try {
-        await herdr(runEnv, ["pane", "run", pane, command]);
+        await herdr(runEnv, ["pane", "run", pane, setup.command]);
       } catch (error) {
         rmSync(file, { force: true });
         throw error;
+      } finally {
+        pendingTokenFiles.delete(pane);
       }
       await startAgent(runEnv, kind, pane, name);
+    },
+    // A cancelled start: its token file must not outlive it.
+    cancelStart(pane) {
+      const file = pendingTokenFiles.get(pane);
+      if (file) rmSync(file, { force: true });
     },
     async exitCode(pane) {
       const reply = await herdrJson(runEnv, ["pane", "get", pane]).catch(() => undefined);

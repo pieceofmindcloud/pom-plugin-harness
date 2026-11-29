@@ -42,12 +42,37 @@ export function agentLabel(kind, name, index) {
   return cleaned || `${kind}-${index}`;
 }
 
-/** The lines of `output` after line `since` (a cursor from an earlier read). */
 /** A pane's text with any agent token blanked (defense in depth: it is never typed). */
 export function redactTokens(text) {
   return String(text ?? "").replace(/HARNESS_AGENT_TOKEN=\S+/g, "HARNESS_AGENT_TOKEN=[redacted]");
 }
 
+/** `value` as a single-quoted POSIX shell word. */
+export function posixQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+/** `value` as a single-quoted PowerShell string. */
+export function powershellQuote(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+/**
+ * The file a pane reads its agent token from (plain text, mode 600) and the
+ * command that loads it into the shell and deletes it. PowerShell reads the
+ * file instead of dot-sourcing a script, which the default execution policy
+ * blocks.
+ */
+export function tokenSetup(file, token, windows) {
+  if (windows) {
+    const path = powershellQuote(file);
+    return { content: `${token}\r\n`, command: `$env:HARNESS_AGENT_TOKEN=(Get-Content -Raw ${path}).Trim(); Remove-Item -Force ${path}; Clear-Host` };
+  }
+  const path = posixQuote(file);
+  return { content: `${token}\n`, command: `HARNESS_AGENT_TOKEN=$(cat ${path}); export HARNESS_AGENT_TOKEN; rm -f ${path}; clear` };
+}
+
+/** The lines of `output` after line `since` (a cursor from an earlier read). */
 export function outputSince(output, since) {
   const lines = redactTokens(output).replace(/\s+$/, "").split("\n");
   const total = lines.length === 1 && lines[0] === "" ? 0 : lines.length;
@@ -186,6 +211,8 @@ export function createAgentRegistry({
           log(`could not start ${kind}: ${error.message}`);
           // The steps still running close whatever they made when they end
           // (a herdr call that never returns must not hold this up).
+          ops.cancelStart?.(agent.pane);
+          await closeIfCancelled();
           work.catch(() => {}).then(closeIfCancelled);
           if (!stopped) await send("agent.failed", agent, error.message, { title: `${label} failed to start`, body: error.message, level: "error" });
         }
@@ -230,8 +257,10 @@ export function createAgentRegistry({
       const agent = get(id);
       agents.delete(agent.id);
       agent.cancelled = true;
-      // Still starting: the background start closes the tab at its next step.
-      if (agent.status !== "starting" && agent.tab && !agent.closed) {
+      // Still starting: close the tab if it exists already; the background
+      // start also checks the flag at its next step.
+      if (agent.status === "starting") ops.cancelStart?.(agent.pane);
+      if (agent.tab && !agent.closed) {
         agent.closed = true;
         await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
       }
