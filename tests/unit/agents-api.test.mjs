@@ -430,7 +430,7 @@ test("the token file path is quoted for each shell, quotes included", () => {
   assert.equal(posix.content, "tok\n");
   assert.equal(posix.command, "HARNESS_AGENT_TOKEN=$(cat '/d/it'\\''s/a.txt'); export HARNESS_AGENT_TOKEN; rm -f '/d/it'\\''s/a.txt'; clear");
   const windows = tokenSetup("C:\\it's\\a.txt", "tok", true);
-  assert.equal(windows.command, "$env:HARNESS_AGENT_TOKEN=(Get-Content -Raw 'C:\\it''s\\a.txt').Trim(); Remove-Item -Force 'C:\\it''s\\a.txt'; Clear-Host");
+  assert.equal(windows.command, "$env:HARNESS_AGENT_TOKEN=(Get-Content -LiteralPath 'C:\\it''s\\a.txt' -Raw).Trim(); Remove-Item -LiteralPath 'C:\\it''s\\a.txt' -Force; Clear-Host");
   assert.doesNotMatch(windows.command + posix.command, /tok/);
 });
 

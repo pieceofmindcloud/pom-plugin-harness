@@ -66,7 +66,7 @@ export function powershellQuote(value) {
 export function tokenSetup(file, token, windows) {
   if (windows) {
     const path = powershellQuote(file);
-    return { content: `${token}\r\n`, command: `$env:HARNESS_AGENT_TOKEN=(Get-Content -Raw ${path}).Trim(); Remove-Item -Force ${path}; Clear-Host` };
+    return { content: `${token}\r\n`, command: `$env:HARNESS_AGENT_TOKEN=(Get-Content -LiteralPath ${path} -Raw).Trim(); Remove-Item -LiteralPath ${path} -Force; Clear-Host` };
   }
   const path = posixQuote(file);
   return { content: `${token}\n`, command: `HARNESS_AGENT_TOKEN=$(cat ${path}); export HARNESS_AGENT_TOKEN; rm -f ${path}; clear` };
