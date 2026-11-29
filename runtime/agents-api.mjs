@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 
 // Coding agents run on request (the plugin's MCP tools) and the tools those
 // agents get to reach the operator (notify_user, ask_user).
@@ -43,8 +43,13 @@ export function agentLabel(kind, name, index) {
 }
 
 /** The lines of `output` after line `since` (a cursor from an earlier read). */
+/** A pane's text with any agent token blanked (defense in depth: it is never typed). */
+export function redactTokens(text) {
+  return String(text ?? "").replace(/HARNESS_AGENT_TOKEN=\S+/g, "HARNESS_AGENT_TOKEN=[redacted]");
+}
+
 export function outputSince(output, since) {
-  const lines = String(output ?? "").replace(/\s+$/, "").split("\n");
+  const lines = redactTokens(output).replace(/\s+$/, "").split("\n");
   const total = lines.length === 1 && lines[0] === "" ? 0 : lines.length;
   const from = Number.isInteger(since) && since >= 0 && since <= total ? since : 0;
   let text = lines.slice(from, total).join("\n");
@@ -124,7 +129,12 @@ export function createAgentRegistry({
   return {
     /** The started agent a per-pane token belongs to, or undefined. */
     agentForToken(token) {
-      return typeof token === "string" ? [...agents.values()].find((agent) => agent.token === token) : undefined;
+      if (typeof token !== "string") return undefined;
+      const candidate = Buffer.from(token);
+      return [...agents.values()].find((agent) => {
+        const expected = Buffer.from(agent.token);
+        return expected.length === candidate.length && timingSafeEqual(expected, candidate);
+      });
     },
 
     list() {
@@ -142,26 +152,42 @@ export function createAgentRegistry({
       // A tool call must answer within seconds (the plugin host serves one
       // request at a time): the tab and the agent start in the background,
       // the status goes from `starting` to `working`, or `failed` with an event.
+      // The deadline (or a stop) only marks the start cancelled; the herdr
+      // calls already running finish, so each step checks the flag and a
+      // cancelled start closes its tab instead of leaving an agent nobody sees.
+      const closeIfCancelled = async () => {
+        if (!agent.cancelled) return false;
+        if (agent.tab && !agent.closed) {
+          agent.closed = true;
+          await ops.closeTab(agent.tab).catch(() => {});
+        }
+        return true;
+      };
+      const work = (async () => {
+        const { tab, pane } = await ops.createTab(label);
+        agent.tab = tab;
+        agent.pane = pane;
+        if (await closeIfCancelled()) return;
+        await ops.startAgent(kind, id, pane, agent.token);
+        if (await closeIfCancelled()) return;
+        await ops.prompt(pane, task);
+        await closeIfCancelled();
+      })();
       agent.started = (async () => {
         try {
-          await deadline((async () => {
-            const { tab, pane } = await ops.createTab(label);
-            agent.tab = tab;
-            agent.pane = pane;
-            if (!agents.has(id)) return;
-            await ops.startAgent(kind, id, pane, agent.token);
-            await ops.prompt(pane, task);
-          })(), startDeadlineMs);
-          if (!agents.has(id)) {
-            if (agent.tab) await ops.closeTab(agent.tab).catch(() => {});
-            return;
-          }
-          agent.status = "working";
+          await deadline(work, startDeadlineMs);
+          if (agent.cancelled) await closeIfCancelled();
+          else agent.status = "working";
         } catch (error) {
+          const stopped = agent.cancelled;
+          agent.cancelled = true;
           agent.status = "failed";
           agent.error = error.message;
           log(`could not start ${kind}: ${error.message}`);
-          await send("agent.failed", agent, error.message, { title: `${label} failed to start`, body: error.message, level: "error" });
+          // The steps still running close whatever they made when they end
+          // (a herdr call that never returns must not hold this up).
+          work.catch(() => {}).then(closeIfCancelled);
+          if (!stopped) await send("agent.failed", agent, error.message, { title: `${label} failed to start`, body: error.message, level: "error" });
         }
       })();
       return describe(agent);
@@ -203,8 +229,12 @@ export function createAgentRegistry({
     async stop(id) {
       const agent = get(id);
       agents.delete(agent.id);
-      // Still starting: the background start closes the tab once it exists.
-      if (agent.tab) await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
+      agent.cancelled = true;
+      // Still starting: the background start closes the tab at its next step.
+      if (agent.status !== "starting" && agent.tab && !agent.closed) {
+        agent.closed = true;
+        await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
+      }
       return { status: "stopped", agent: agent.id };
     },
 

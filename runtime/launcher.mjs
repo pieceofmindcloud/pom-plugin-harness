@@ -1049,8 +1049,20 @@ function startAgentRegistry(runEnv) {
     // The pane's shell gets the agent's own token before the agent starts, so
     // its notify_user/ask_user calls name it (herdr has no per-pane env).
     async startAgent(kind, name, pane, agentPaneToken) {
-      const command = isWindows ? `$env:HARNESS_AGENT_TOKEN="${agentPaneToken}"; cls` : ` export HARNESS_AGENT_TOKEN=${agentPaneToken}; clear`;
-      await herdr(runEnv, ["pane", "run", pane, command]);
+      // The token is never typed into the pane: the shell sources a mode-600
+      // file and deletes it, so only the file's path shows on screen.
+      const dir = join(dataDir, "agent-env");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, `${randomBytes(12).toString("hex")}.${isWindows ? "ps1" : "sh"}`);
+      writeFileSync(file, isWindows ? `$env:HARNESS_AGENT_TOKEN="${agentPaneToken}"\r\n` : `export HARNESS_AGENT_TOKEN='${agentPaneToken}'\n`, { mode: 0o600 });
+      chmodSync(file, 0o600);
+      const command = isWindows ? `. '${file}'; Remove-Item -Force '${file}'; cls` : `. '${file}'; rm -f '${file}'; clear`;
+      try {
+        await herdr(runEnv, ["pane", "run", pane, command]);
+      } catch (error) {
+        rmSync(file, { force: true });
+        throw error;
+      }
       await startAgent(runEnv, kind, pane, name);
     },
     async exitCode(pane) {

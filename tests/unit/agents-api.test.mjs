@@ -9,6 +9,7 @@ import {
   createAgentRegistry,
   mcpServerSource,
   outputSince,
+  redactTokens,
   piExtensionSource,
   routeAgents,
   withHarnessMcp,
@@ -381,4 +382,44 @@ test("start_agent answers at once and a stop while starting closes the tab later
   release();
   await done;
   assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t7"]);
+});
+
+test("a start past its deadline is cancelled: no agent is started and its tab is closed", async () => {
+  const { herdr, events, registry } = setup({ startDeadlineMs: 20 });
+  let release;
+  herdr.ops.createTab = () => new Promise((resolve) => (release = () => resolve({ tab: "t5", pane: "p5" })));
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  const started = registry.whenStarted(id);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  await started;
+  release();
+  for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(herdr.calls.some((call) => call[0] === "startAgent"), false);
+  assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t5"]);
+  assert.equal(events.filter((event) => event.type === "agent.failed").length, 1);
+});
+
+test("a stopped start posts no agent.failed and stops before the agent starts", async () => {
+  const { herdr, events, registry } = setup({ startDeadlineMs: 20 });
+  let release;
+  herdr.ops.createTab = () => new Promise((resolve) => (release = () => resolve({ tab: "t6", pane: "p6" })));
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  const started = registry.whenStarted(id);
+  await registry.stop(id);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  await started;
+  release();
+  for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(herdr.calls.some((call) => call[0] === "startAgent"), false);
+  assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t6"]);
+  assert.equal(events.length, 0);
+});
+
+test("read_agent never shows an agent token", async () => {
+  const { herdr, registry } = setup();
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await registry.whenStarted(id);
+  herdr.panes.set("p1", "$ env\nHARNESS_AGENT_TOKEN=abc123 HOME=/h\n");
+  assert.equal((await registry.read(id)).output, "$ env\nHARNESS_AGENT_TOKEN=[redacted] HOME=/h");
+  assert.equal(redactTokens("x HARNESS_AGENT_TOKEN='q'"), "x HARNESS_AGENT_TOKEN=[redacted]");
 });
