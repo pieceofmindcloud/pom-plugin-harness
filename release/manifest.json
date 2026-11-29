@@ -9,5 +9,119 @@
     "network": "internet",
     "listen": "loopback",
     "gpu": false
+  },
+  "tools": {
+    "summary": "Run and follow coding agents (pi, opencode) in herdr tabs.",
+    "list": [
+      {
+        "name": "list_agents",
+        "description": "List the coding agents started through these tools, with their id, name, kind and status (starting, working, blocked, idle, exited, failed).",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "start_agent",
+        "description": "Start a coding agent (pi or opencode) in a new herdr tab of the POM workspace and give it a task. Returns its id; follow it with read_agent.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pi",
+                "opencode"
+              ]
+            },
+            "task": {
+              "type": "string",
+              "description": "The first prompt"
+            },
+            "name": {
+              "type": "string",
+              "description": "Tab label; defaults to <kind>-<n>"
+            }
+          },
+          "required": [
+            "kind",
+            "task"
+          ]
+        }
+      },
+      {
+        "name": "send_message",
+        "description": "Send a prompt to a running agent, as if typed in its tab.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "The agent id from list_agents or start_agent"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "text"
+          ]
+        }
+      },
+      {
+        "name": "read_agent",
+        "description": "Read an agent's terminal output and status. Pass the cursor of the previous read as since to get only the lines after it.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "The agent id from list_agents or start_agent"
+            },
+            "since": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "agent"
+          ]
+        }
+      },
+      {
+        "name": "open_herdr_tab",
+        "description": "Bring an agent's tab to the front of the harness terminal, for the person watching it.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "The agent id from list_agents or start_agent"
+            }
+          },
+          "required": [
+            "agent"
+          ]
+        }
+      },
+      {
+        "name": "stop_agent",
+        "description": "Stop an agent and close its tab.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "The agent id from list_agents or start_agent"
+            }
+          },
+          "required": [
+            "agent"
+          ]
+        },
+        "destructive": true
+      }
+    ]
   }
 }

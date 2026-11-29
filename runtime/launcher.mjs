@@ -38,6 +38,7 @@ import {
   parsePomModels,
   preferredModel,
 } from "./agents.mjs";
+import { createAgentRegistry, mcpServerSource, piExtensionSource, routeAgents, withHarnessMcp } from "./agents-api.mjs";
 import { GOOSE_TAB, configureGoose, ensureGoose, gooseEnabled, installedPlugins, removeGooseCommand } from "./goose.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -69,6 +70,10 @@ const TOKEN_HEADER = "x-pom-plugin-token";
 const MODEL_POLL_MS = Number(env.HARNESS_POM_MODEL_POLL_MS || 15_000);
 const PROVIDER = "pom";
 const token = randomBytes(32).toString("base64url");
+/** What the agents' notify_user/ask_user present to `/agent-tools/*`: never the plugin token. */
+const agentToken = randomBytes(32).toString("base64url");
+const AGENT_TOKEN_HEADER = "x-harness-agent-token";
+const AGENT_POLL_MS = Number(env.HARNESS_POM_AGENT_POLL_MS || 2_000);
 const agentsManifestPath = join(here, "agents.json");
 const npmCli = join(here, "npm", "bin", "npm-cli.js");
 let server;
@@ -590,8 +595,12 @@ async function startAgent(runEnv, kind, pane) {
 // --- Terminal endpoint -------------------------------------------------------
 
 function tokenMatches(candidate) {
+  return secretMatches(candidate, token);
+}
+
+function secretMatches(candidate, secret) {
   if (typeof candidate !== "string") return false;
-  const expected = Buffer.from(token);
+  const expected = Buffer.from(secret);
   const actual = Buffer.from(candidate);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
@@ -646,8 +655,25 @@ function startTerminalServer(runEnv) {
   const pty = require("node-pty");
   const { WebSocketServer } = require("ws");
   const sockets = new WebSocketServer({ noServer: true });
-  const httpServer = http.createServer((request, response) => {
-    if (!tokenMatches(request.headers[TOKEN_HEADER])) {
+  const httpServer = http.createServer(async (request, response) => {
+    const url = new URL(request.url, "http://terminal.invalid");
+    const scope = tokenMatches(request.headers[TOKEN_HEADER]) ? "plugin"
+      : secretMatches(request.headers[AGENT_TOKEN_HEADER], agentToken) ? "agent" : undefined;
+    if (scope && agentRegistry && (url.pathname.startsWith("/tools/") || url.pathname.startsWith("/agent-tools/") || url.pathname === "/notifications/answer")) {
+      let body;
+      try {
+        body = await readJsonBody(request);
+      } catch (error) {
+        response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
+        return;
+      }
+      const reply = await routeAgents(agentRegistry, request.method, url, body, scope);
+      if (reply) {
+        response.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.body));
+        return;
+      }
+    }
+    if (scope !== "plugin") {
       response.writeHead(401, { "content-type": "text/plain" }).end("missing or invalid plugin token");
       return;
     }
@@ -945,6 +971,123 @@ function startGoose(runEnv, models) {
   };
 }
 
+// --- Agents on request (the plugin's MCP tools) --------------------------------
+
+const agentToolsEndpointPath = join(dataDir, "agent-tools.json");
+const agentToolsMcpPath = join(dataDir, "agent-tools-mcp.mjs");
+let agentRegistry;
+
+function readJsonBody(request) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 1_000_000) reject(new Error("body too large"));
+    });
+    request.on("end", () => {
+      if (!raw) return resolve(undefined);
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("body is not JSON"));
+      }
+    });
+    request.on("error", reject);
+  });
+}
+
+/** `POST /api/plugin-host/event` on the node; `{notice_id}` back when `notify` is given. */
+async function postPluginEvent(event) {
+  if (!hostApiUrl || !hostApiToken) throw new Error("the POM gave no host API");
+  const response = await fetch(`${hostApiUrl}/event`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-pom-plugin-host-token": hostApiToken },
+    body: JSON.stringify(event),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`event ${event.type}: HTTP ${response.status}`);
+  return response.json().catch(() => ({}));
+}
+
+/** Pane text from `herdr pane read`: plain text, or the JSON reply's text when it answers in JSON. */
+export function paneText(stdout) {
+  const text = String(stdout ?? "");
+  if (!text.trimStart().startsWith("{")) return text;
+  try {
+    const reply = JSON.parse(text);
+    const result = reply.result ?? reply;
+    return result.read?.text ?? result.text ?? text;
+  } catch {
+    return text;
+  }
+}
+
+/** herdr's lifecycle state per pane from `herdr agent list`. */
+export function agentStates(listed) {
+  const states = new Map();
+  for (const agent of listed?.agents ?? []) {
+    const state = agent.agent_status ?? agent.status ?? agent.state;
+    if (agent.pane_id) states.set(agent.pane_id, typeof state === "string" ? state : "unknown");
+  }
+  return states;
+}
+
+function startAgentRegistry(runEnv) {
+  const ops = {
+    async createTab(label) {
+      const pom = await pomWorkspace(runEnv);
+      if (!pom) throw new Error("no POM workspace in herdr");
+      const tab = await herdrJson(runEnv, ["tab", "create", "--workspace", pom.workspace_id, "--cwd", workspace, "--label", label, "--no-focus"]);
+      return { tab: tab.tab?.tab_id ?? tab.tab_id, pane: tab.root_pane.pane_id };
+    },
+    startAgent: (kind, name, pane) => herdrJson(runEnv, ["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000"]),
+    prompt: (pane, text) => herdrJson(runEnv, ["agent", "prompt", pane, text]),
+    readPane: async (pane) => paneText(await herdr(runEnv, ["pane", "read", pane, "--source", "recent", "--lines", "1000"])),
+    focusTab: (tab) => herdrJson(runEnv, ["tab", "focus", tab]),
+    closeTab: (tab) => herdr(runEnv, ["tab", "close", tab]),
+  };
+  const registry = createAgentRegistry({ ops, postEvent: postPluginEvent, log });
+  let polling = false;
+  const timer = setInterval(async () => {
+    if (polling || registry.list().agents.length === 0) return;
+    polling = true;
+    try {
+      await registry.observe(agentStates(await herdrJson(runEnv, ["agent", "list"])));
+    } catch (error) {
+      log(`agent states unavailable: ${error.message}`);
+    } finally {
+      polling = false;
+    }
+  }, AGENT_POLL_MS);
+  timer.unref();
+  return registry;
+}
+
+/**
+ * notify_user and ask_user for the agents: a pi extension in pi's private home
+ * and a stdio MCP server OpenCode starts (its plugin-owned `mcp.pom-harness`
+ * entry). Both read the launcher's address from `agent-tools.json` at each
+ * call, written again by `writeAgentToolsEndpoint` on every start.
+ */
+function writeAgentTools() {
+  const extension = join(home, ".pi", "agent", "extensions", "pom-harness-tools.ts");
+  mkdirSync(dirname(extension), { recursive: true });
+  writeIfDifferent(extension, piExtensionSource(agentToolsEndpointPath));
+  writeIfDifferent(agentToolsMcpPath, mcpServerSource(agentToolsEndpointPath));
+  const opencodeConfig = join(home, ".config", "opencode", "opencode.json");
+  mkdirSync(dirname(opencodeConfig), { recursive: true });
+  writeIfDifferent(opencodeConfig, `${JSON.stringify(withHarnessMcp(readJson(opencodeConfig, {}), [nodeBin, agentToolsMcpPath]), null, 2)}\n`);
+}
+
+function writeIfDifferent(path, text) {
+  if (readFileSafe(path) !== text) writeFileSync(path, text);
+}
+
+function writeAgentToolsEndpoint(port) {
+  writeFileSync(agentToolsEndpointPath, `${JSON.stringify({ url: `http://127.0.0.1:${port}`, token: agentToken })}\n`, { mode: 0o600 });
+}
+
 // --- Main -------------------------------------------------------------------
 
 async function main() {
@@ -960,6 +1103,7 @@ async function main() {
   if (runEnv.LOCALAPPDATA) mkdirSync(runEnv.LOCALAPPDATA, { recursive: true });
   writeHerdrConfig(runEnv.HERDR_CONFIG_PATH, shell);
   writePiTrust();
+  writeAgentTools();
 
   let models = [];
   let warning;
@@ -984,7 +1128,9 @@ async function main() {
     log(error.message);
   });
   await namePiTab(runEnv).catch((error) => log(error.message));
+  agentRegistry = startAgentRegistry(runEnv);
   const port = await startTerminalServer(runEnv);
+  writeAgentToolsEndpoint(port);
   let agents;
   startAgents(runEnv, models)
     .then((started) => {

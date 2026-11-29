@@ -7,8 +7,9 @@
 //! status as the dynamic `ui/runtime.json` asset.
 
 mod supervisor;
+mod tools;
 
-use supervisor::{note_plugins_changed, plugin_directory, Gateway, Supervisor};
+use supervisor::{note_plugins_changed, plugin_directory, Gateway, Status, Supervisor};
 
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_void};
@@ -126,12 +127,27 @@ fn query_inner(state: &PluginState, request: &[u8]) -> Result<Value, String> {
         // A plugin installed, updated or removed on this machine: the launcher
         // reads the listing again (Goose's tab follows the Goose plugin).
         "host.event" => {
-            if let (Some(kind), Ok(base)) = (request["event"]["type"].as_str(), plugin_directory())
-            {
+            let kind = request["event"]["type"].as_str();
+            // The operator answered (or let expire) a notice an agent's
+            // ask_user posted: the launcher hands it to the waiting call.
+            if kind == Some("notification.answer") {
+                if let Status::Ready { port, token, .. } = state.supervisor.status() {
+                    tools::forward_answer(port, token, request["event"]["payload"].clone());
+                }
+            }
+            if let (Some(kind), Ok(base)) = (kind, plugin_directory()) {
                 note_plugins_changed(&base.join("data"), kind);
             }
             Ok(json!({"status": "ok"}))
         }
+        // The MCP tools of `release/manifest.json`, each one a launcher route.
+        "rpc.tools.call" => Ok(match state.supervisor.status() {
+            Status::Ready { port, token, .. } => tools::call(port, &token, &request),
+            _ => json!({
+                "content": [{"type": "text", "text": "the harness is still starting; try again shortly"}],
+                "is_error": true
+            }),
+        }),
         "ui.upstream" => Ok(state.supervisor.status().upstream_json()),
         // The loader's "Try again". Plugins are local to their node, so every
         // node profile may restart its own harness.

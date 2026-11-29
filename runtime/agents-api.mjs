@@ -1,0 +1,398 @@
+// Coding agents run on request (the plugin's MCP tools) and the tools those
+// agents get to reach the operator (notify_user, ask_user).
+//
+// The launcher builds one registry with herdr operations (`ops`) and a way to
+// post plugin events to the POM (`postEvent`, `POST /api/plugin-host/event`).
+// Both are injected so this file is unit tested without herdr or a node.
+//
+// - Each started agent gets its own tab in the POM workspace; its output is
+//   read from that tab's pane.
+// - `observe(states)` gets herdr's agent state per pane (polled by the
+//   launcher) and posts `agent.finished`, `agent.needs_input` and
+//   `agent.failed` on transitions. `needs_input` and `failed` always notify
+//   the operator; `finished` only when the agent did not call `notify_user`
+//   in that turn.
+// - `ask` posts `agent.needs_input` with `notify.actions` (one per option) and
+//   resolves when the node delivers `notification.answer` (`answer`).
+
+export const AGENT_KINDS = ["pi", "opencode"];
+const SETTLED = new Set(["idle", "done"]);
+/** One long-poll of `ask`/`answer`: well under any HTTP client's own timeout. */
+export const ASK_POLL_MS = 100_000;
+const MAX_OUTPUT_CHARS = 200_000;
+
+export class AgentError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** A tab label: what the caller asked for, else `<kind>-<n>`. */
+export function agentLabel(kind, name, index) {
+  const cleaned = typeof name === "string" ? name.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 40) : "";
+  return cleaned || `${kind}-${index}`;
+}
+
+/** The lines of `output` after line `since` (a cursor from an earlier read). */
+export function outputSince(output, since) {
+  const lines = String(output ?? "").replace(/\s+$/, "").split("\n");
+  const total = lines.length === 1 && lines[0] === "" ? 0 : lines.length;
+  const from = Number.isInteger(since) && since >= 0 && since <= total ? since : 0;
+  let text = lines.slice(from, total).join("\n");
+  if (text.length > MAX_OUTPUT_CHARS) text = text.slice(-MAX_OUTPUT_CHARS);
+  return { output: text, cursor: total };
+}
+
+/** `[option, ...]` (1-3 strings) as notice actions `opt_1`..`opt_3`. */
+export function askActions(options) {
+  if (!Array.isArray(options) || options.length < 1 || options.length > 3) {
+    throw new AgentError(400, "options must be 1 to 3 strings");
+  }
+  return options.map((label, index) => {
+    if (typeof label !== "string" || !label.trim()) throw new AgentError(400, "options must be 1 to 3 strings");
+    return { id: `opt_${index + 1}`, label: label.trim().slice(0, 60) };
+  });
+}
+
+export function createAgentRegistry({ ops, postEvent, log = () => {}, askPollMs = ASK_POLL_MS }) {
+  const agents = new Map();
+  /** notice_id -> { options, answer?, waiters: Set<fn> } */
+  const questions = new Map();
+  let counter = 0;
+
+  const byPane = (pane) => [...agents.values()].find((agent) => agent.pane === pane);
+  const get = (id) => {
+    const agent = agents.get(String(id ?? ""));
+    if (!agent) throw new AgentError(404, `no agent ${id}`);
+    return agent;
+  };
+  const describe = (agent) => ({ id: agent.id, name: agent.name, kind: agent.kind, status: agent.status, started_at: agent.startedAt });
+  const send = async (type, agent, summary, notify) => {
+    const payload = { agent: agent.id, name: agent.name, summary };
+    try {
+      return await postEvent({ type, payload, ...(notify && { notify }) });
+    } catch (error) {
+      log(`event ${type} not posted: ${error.message}`);
+      return undefined;
+    }
+  };
+  const fromPane = (pane) => byPane(pane) ?? { id: pane ? `pane:${pane}` : "unknown", name: "agent", pane };
+
+  return {
+    list() {
+      return { agents: [...agents.values()].map(describe) };
+    },
+
+    async start({ kind, task, name } = {}) {
+      if (!AGENT_KINDS.includes(kind)) throw new AgentError(400, `kind must be one of ${AGENT_KINDS.join(", ")}`);
+      if (typeof task !== "string" || !task.trim()) throw new AgentError(400, "task is required");
+      counter += 1;
+      const id = `${kind}-${counter}`;
+      const label = agentLabel(kind, name, counter);
+      const { tab, pane } = await ops.createTab(label);
+      const agent = { id, name: label, kind, tab, pane, status: "starting", startedAt: new Date().toISOString(), notified: false, seen: false };
+      agents.set(id, agent);
+      try {
+        await ops.startAgent(kind, id, pane);
+        await ops.prompt(pane, task);
+        agent.status = "working";
+      } catch (error) {
+        agent.status = "failed";
+        await send("agent.failed", agent, error.message, { title: `${label} failed to start`, body: error.message, level: "error" });
+        throw new AgentError(502, `could not start ${kind}: ${error.message}`);
+      }
+      return describe(agent);
+    },
+
+    async message(id, text) {
+      const agent = get(id);
+      if (typeof text !== "string" || !text.trim()) throw new AgentError(400, "text is required");
+      await ops.prompt(agent.pane, text);
+      agent.status = "working";
+      agent.notified = false;
+      return { status: "sent", agent: agent.id };
+    },
+
+    async read(id, since) {
+      const agent = get(id);
+      const output = await ops.readPane(agent.pane);
+      return { status: agent.status, ...outputSince(output, since === undefined ? undefined : Number(since)) };
+    },
+
+    async focus(id) {
+      const agent = get(id);
+      await ops.focusTab(agent.tab);
+      return { status: "focused", agent: agent.id };
+    },
+
+    async stop(id) {
+      const agent = get(id);
+      agents.delete(agent.id);
+      await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
+      return { status: "stopped", agent: agent.id };
+    },
+
+    /** herdr's agent state per pane; a pane with no agent is missing from `states`. */
+    async observe(states) {
+      for (const agent of [...agents.values()]) {
+        if (agent.status === "starting" || agent.status === "failed" || agent.status === "exited") continue;
+        const state = states.get(agent.pane);
+        const previous = agent.status;
+        if (state === undefined) {
+          if (!agent.seen) continue;
+          agent.status = "exited";
+          await send("agent.finished", agent, "the agent exited", { title: `${agent.name} exited`, level: "info" });
+          continue;
+        }
+        agent.seen = true;
+        if (state === previous) continue;
+        if (state === "blocked") {
+          agent.status = "blocked";
+          await send("agent.needs_input", agent, "the agent waits for an answer", { title: `${agent.name} needs input`, level: "warning" });
+        } else if (SETTLED.has(state) && (previous === "working" || previous === "blocked")) {
+          agent.status = "idle";
+          const notify = agent.notified ? undefined : { title: `${agent.name} finished`, level: "info" };
+          await send("agent.finished", agent, "the agent finished its turn", notify);
+          agent.notified = false;
+        } else if (state === "working") {
+          agent.status = "working";
+        } else if (SETTLED.has(state)) {
+          agent.status = "idle";
+        }
+      }
+    },
+
+    /** `notify_user` called by an agent in `pane`. */
+    async notifyFromAgent({ pane, title, body, level } = {}) {
+      if (typeof title !== "string" || !title.trim()) throw new AgentError(400, "title is required");
+      const agent = fromPane(pane);
+      if (agents.has(agent.id)) agent.notified = true;
+      const notify = { title: title.slice(0, 120), ...(typeof body === "string" && { body: body.slice(0, 2000) }), ...(["info", "warning", "error"].includes(level) && { level }) };
+      await send("agent.notify", agent, notify.title, notify);
+      return { status: "notified" };
+    },
+
+    /** `ask_user` called by an agent in `pane`: posts the notice, then waits like `answer`. */
+    async ask({ pane, question, options } = {}) {
+      if (typeof question !== "string" || !question.trim()) throw new AgentError(400, "question is required");
+      const actions = askActions(options);
+      const agent = fromPane(pane);
+      const reply = await postEvent({
+        type: "agent.needs_input",
+        payload: { agent: agent.id, name: agent.name, summary: question.slice(0, 500) },
+        notify: { title: `${agent.name} asks`, body: question.slice(0, 2000), level: "warning", actions },
+      });
+      const noticeId = reply?.notice_id;
+      if (!noticeId) throw new AgentError(502, "the POM returned no notice_id");
+      questions.set(noticeId, { actions, answer: undefined, waiters: new Set() });
+      return this.answer(noticeId);
+    },
+
+    /**
+     * Waits up to one poll for the operator's answer to `noticeId`:
+     * `{status: "answered", option}`, `{status: "expired"}`, or
+     * `{status: "waiting", notice_id}` (call again).
+     */
+    answer(noticeId) {
+      const question = questions.get(noticeId);
+      if (!question) return Promise.reject(new AgentError(404, `no question ${noticeId}`));
+      const settle = () => {
+        questions.delete(noticeId);
+        return question.answer;
+      };
+      if (question.answer) return Promise.resolve(settle());
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          question.waiters.delete(waiter);
+          resolve({ status: "waiting", notice_id: noticeId });
+        }, askPollMs);
+        const waiter = () => {
+          clearTimeout(timer);
+          resolve(settle());
+        };
+        question.waiters.add(waiter);
+      });
+    },
+
+    /** `notification.answer {notice_id, action, by}` from the node. */
+    deliverAnswer({ notice_id: noticeId, action } = {}) {
+      const question = questions.get(noticeId);
+      if (!question) return false;
+      if (action === "expired") question.answer = { status: "expired" };
+      else {
+        const chosen = question.actions.find((entry) => entry.id === action);
+        question.answer = chosen ? { status: "answered", option: chosen.label } : { status: "answered", option: String(action ?? "") };
+      }
+      for (const waiter of [...question.waiters]) waiter();
+      return true;
+    },
+  };
+}
+
+/**
+ * The loopback routes over the registry. `url` is a URL object, `body` the
+ * parsed JSON body. Returns `{status, body}`; unknown paths are `undefined`.
+ *
+ * Plugin token: `GET/POST /tools/agents`, `POST /tools/agents/:id/message`,
+ * `GET /tools/agents/:id/output?since=`, `POST /tools/agents/:id/focus`,
+ * `DELETE /tools/agents/:id`, `POST /notifications/answer`.
+ * Agent token: `POST /agent-tools/notify`, `POST /agent-tools/ask`,
+ * `GET /agent-tools/answer?notice_id=`.
+ */
+export async function routeAgents(registry, method, url, body, scope) {
+  const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  const run = async (work) => {
+    try {
+      return { status: 200, body: await work() };
+    } catch (error) {
+      return { status: error instanceof AgentError ? error.status : 500, body: { error: error.message } };
+    }
+  };
+  if (scope === "plugin") {
+    if (parts[0] === "notifications" && parts[1] === "answer" && method === "POST") {
+      return run(async () => ({ delivered: registry.deliverAnswer(body ?? {}) }));
+    }
+    if (parts[0] !== "tools" || parts[1] !== "agents") return undefined;
+    const [, , id, action] = parts;
+    if (!id && method === "GET") return run(() => registry.list());
+    if (!id && method === "POST") return run(() => registry.start(body ?? {}));
+    if (id && !action && method === "DELETE") return run(() => registry.stop(id));
+    if (action === "message" && method === "POST") return run(() => registry.message(id, body?.text));
+    if (action === "output" && method === "GET") {
+      const since = url.searchParams.get("since");
+      return run(() => registry.read(id, since === null ? undefined : Number(since)));
+    }
+    if (action === "focus" && method === "POST") return run(() => registry.focus(id));
+    return undefined;
+  }
+  if (scope === "agent" && parts[0] === "agent-tools") {
+    if (parts[1] === "notify" && method === "POST") return run(() => registry.notifyFromAgent(body ?? {}));
+    if (parts[1] === "ask" && method === "POST") return run(() => registry.ask(body ?? {}));
+    if (parts[1] === "answer" && method === "GET") return run(() => registry.answer(url.searchParams.get("notice_id")));
+  }
+  return undefined;
+}
+
+// --- The tools each harness agent gets -----------------------------------------
+
+const TOOL_DESCRIPTIONS = {
+  notify_user:
+    "Tell the person running this machine something worth their attention (work finished, a result, a problem). Use it once at the end of a task you were asked to report on; do not use it for routine progress.",
+  ask_user:
+    "Ask the person running this machine a question with 1 to 3 short answer options, and wait for the option they pick. Returns the chosen option, or 'expired' when nobody answered in time.",
+};
+const TOOL_SCHEMAS = {
+  notify_user: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "One line" },
+      body: { type: "string" },
+      level: { type: "string", enum: ["info", "warning", "error"] },
+    },
+    required: ["title"],
+  },
+  ask_user: {
+    type: "object",
+    properties: {
+      question: { type: "string" },
+      options: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 3 },
+    },
+    required: ["question", "options"],
+  },
+};
+
+/**
+ * The code shared by the pi extension and the MCP server: reads the
+ * launcher's address from `endpointFile` at each call (the launcher rewrites it
+ * on every start) and calls `/agent-tools/*`. `ask_user` polls until answered.
+ */
+export function agentToolsClientSource(endpointFile) {
+  return `const ENDPOINT_FILE = ${JSON.stringify(endpointFile)};
+async function harnessCall(method, path, body) {
+  const { readFileSync } = await import("node:fs");
+  const { url, token } = JSON.parse(readFileSync(ENDPOINT_FILE, "utf8"));
+  const response = await fetch(url + path, {
+    method,
+    headers: { "content-type": "application/json", "x-harness-agent-token": token },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const reply = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(reply.error || ("HTTP " + response.status));
+  return reply;
+}
+async function runHarnessTool(name, args) {
+  const pane = process.env.HERDR_PANE_ID || "";
+  if (name === "notify_user") {
+    await harnessCall("POST", "/agent-tools/notify", { ...args, pane });
+    return "The person was notified.";
+  }
+  let reply = await harnessCall("POST", "/agent-tools/ask", { ...args, pane });
+  while (reply.status === "waiting") {
+    reply = await harnessCall("GET", "/agent-tools/answer?notice_id=" + encodeURIComponent(reply.notice_id));
+  }
+  return reply.status === "expired" ? "expired" : reply.option;
+}
+`;
+}
+
+/** `~/.pi/agent/extensions/pom-harness-tools.ts`: notify_user and ask_user for pi. */
+export function piExtensionSource(endpointFile) {
+  const tools = Object.keys(TOOL_SCHEMAS).map((name) => `  pi.registerTool({
+    name: ${JSON.stringify(name)},
+    label: ${JSON.stringify(name)},
+    description: ${JSON.stringify(TOOL_DESCRIPTIONS[name])},
+    parameters: ${JSON.stringify(TOOL_SCHEMAS[name])},
+    async execute(_id, params) {
+      return { content: [{ type: "text", text: await runHarnessTool(${JSON.stringify(name)}, params) }], details: {} };
+    },
+  });`).join("\n");
+  return `// Written by the POM harness plugin on every start; edits are replaced.
+${agentToolsClientSource(endpointFile)}
+export default function (pi) {
+${tools}
+}
+`;
+}
+
+/**
+ * A stdio MCP server with notify_user and ask_user, for OpenCode (its
+ * `mcp.pom-harness` entry). Newline-delimited JSON-RPC 2.0.
+ */
+export function mcpServerSource(endpointFile) {
+  const tools = Object.keys(TOOL_SCHEMAS).map((name) => ({ name, description: TOOL_DESCRIPTIONS[name], inputSchema: TOOL_SCHEMAS[name] }));
+  return `// Written by the POM harness plugin on every start; edits are replaced.
+import { createInterface } from "node:readline";
+${agentToolsClientSource(endpointFile)}
+const TOOLS = ${JSON.stringify(tools)};
+const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+createInterface({ input: process.stdin }).on("line", async (line) => {
+  let request;
+  try { request = JSON.parse(line); } catch { return; }
+  if (request.id === undefined) return;
+  if (request.method === "initialize") {
+    write({ id: request.id, result: { protocolVersion: request.params?.protocolVersion || "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "pom-harness", version: "1" } } });
+  } else if (request.method === "tools/list") {
+    write({ id: request.id, result: { tools: TOOLS } });
+  } else if (request.method === "tools/call") {
+    try {
+      const text = await runHarnessTool(request.params?.name, request.params?.arguments ?? {});
+      write({ id: request.id, result: { content: [{ type: "text", text }] } });
+    } catch (error) {
+      write({ id: request.id, result: { content: [{ type: "text", text: error.message }], isError: true } });
+    }
+  } else if (request.method === "ping") {
+    write({ id: request.id, result: {} });
+  } else {
+    write({ id: request.id, error: { code: -32601, message: "method not found" } });
+  }
+});
+`;
+}
+
+/** OpenCode's config with the plugin-owned `mcp.pom-harness` entry; other entries kept. */
+export function withHarnessMcp(config, command) {
+  const next = { ...(config ?? {}) };
+  next.mcp = { ...(next.mcp ?? {}), "pom-harness": { type: "local", command, enabled: true } };
+  return next;
+}
