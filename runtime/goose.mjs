@@ -10,7 +10,8 @@
  * GitHub publishes for each asset (the same pin as `pom-plugin-goose`).
  * Goose runs with a private root (`GOOSE_PATH_ROOT`) whose
  * `config/custom_providers/pom.json` points at the node's `/v1`; the key comes
- * from `$POM_API_KEY` in the pane environment, never from a file.
+ * from `$POM_API_KEY` in the pane environment, never from a file. The optional
+ * remote POM MCP extension is merged into `config/config.yaml` when configured.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -43,6 +44,21 @@ export function gooseEnabled(installed) {
   return Array.isArray(installed?.plugins) && installed.plugins.some((plugin) => plugin?.code === "goose");
 }
 
+/** Refuse terminal-input control unless the pane's foreground process is Goose itself. */
+export function gooseProcessRunning(info) {
+  const processes = info?.process_info?.foreground_processes ?? info?.foreground_processes ?? [];
+  return processes.some((process) => {
+    const cmdline = Array.isArray(process?.cmdline) ? process.cmdline[0] : process?.cmdline;
+    const command = String(process?.argv0 ?? String(cmdline ?? "").trim().split(/\\s+/, 1)[0] ?? "")
+      .replace(/^['\"]|['\"]$/g, "")
+      .replaceAll("\\\\", "/")
+      .split("/")
+      .pop()
+      .toLowerCase();
+    return ["goose", "goose.exe"].includes(command);
+  });
+}
+
 export function gooseAsset(platform = process.platform, arch = process.arch) {
   const entry = ASSETS[`${platform}-${arch}`];
   if (!entry) return undefined;
@@ -56,6 +72,29 @@ export function verifyDigest(bytes, sha256) {
 }
 
 /** Goose's declarative OpenAI-compatible provider for the node's models. */
+export function withPomMcpExtension(config, mcpUrl) {
+  const next = { ...(config ?? {}) };
+  const extensionsAreObject = next.extensions && typeof next.extensions === "object" && !Array.isArray(next.extensions);
+  const extensions = extensionsAreObject ? { ...next.extensions } : {};
+  if (mcpUrl) {
+    extensions.pom = {
+      enabled: true,
+      type: "streamable_http",
+      name: "pom",
+      description: "Access plugins installed on this POM node",
+      uri: mcpUrl,
+      headers: { Authorization: "Bearer $POM_MCP_API_KEY" },
+      env_keys: ["POM_MCP_API_KEY"],
+      timeout: 30,
+    };
+    next.extensions = extensions;
+  } else if (extensionsAreObject) {
+    delete extensions.pom;
+    next.extensions = extensions;
+  }
+  return next;
+}
+
 export function gooseProviderJson(baseURL, models) {
   return {
     name: "pom",
@@ -138,10 +177,25 @@ export async function ensureGoose({ dir, log = () => {}, platform = process.plat
 }
 
 /** Writes the provider under `root` and the `goose` wrapper in `binDir`. */
-export function configureGoose({ root, binDir, binary, llmBaseUrl, models, windows }) {
-  const providers = join(root, "config", "custom_providers");
+export function configureGoose({ root, binDir, binary, llmBaseUrl, models, windows, pomMcpUrl, yaml }) {
+  const configDir = join(root, "config");
+  const providers = join(configDir, "custom_providers");
   mkdirSync(providers, { recursive: true });
   writeFileSync(join(providers, "pom.json"), `${JSON.stringify(gooseProviderJson(llmBaseUrl, models), null, 2)}\n`);
+  const configPath = join(configDir, "config.yaml");
+  const configText = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+  const document = yaml.parseDocument(configText.trim() ? configText : "{}");
+  if (document.errors.length > 0) throw new Error(`could not read Goose config: ${document.errors[0].message}`);
+  const extensions = document.get("extensions", true);
+  if (pomMcpUrl) {
+    if (!yaml.isMap(document.contents)) throw new Error("Goose config must be a mapping");
+    if (extensions && !yaml.isMap(extensions)) throw new Error("Goose config extensions must be a mapping");
+    if (!extensions) document.set("extensions", {});
+    document.setIn(["extensions", "pom"], withPomMcpExtension({}, pomMcpUrl).extensions.pom);
+  } else if (yaml.isMap(extensions)) {
+    document.deleteIn(["extensions", "pom"]);
+  }
+  writeFileSync(configPath, document.toString());
   const wrapper = join(binDir, windows ? "goose.cmd" : "goose");
   writeFileSync(wrapper, gooseWrapper({ binary, root, model: models[0]?.id ?? null, windows }));
   if (!windows) chmodSync(wrapper, 0o755);

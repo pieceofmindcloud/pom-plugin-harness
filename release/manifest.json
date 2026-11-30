@@ -11,11 +11,11 @@
     "gpu": false
   },
   "tools": {
-    "summary": "Run and follow coding agents (pi, opencode) in herdr tabs.",
+    "summary": "Discover and control coding-agent tabs in the POM herdr workspace; start pi or opencode.",
     "list": [
       {
         "name": "list_agents",
-        "description": "List the coding agents started through these tools, with their id, name, kind and status (starting, working, blocked, idle, exited, failed).",
+        "description": "List agents in the POM herdr workspace, including pi, OpenCode, Goose and agents started outside these tools, with their id, name, kind and current status.",
         "input_schema": {
           "type": "object",
           "properties": {}
@@ -51,7 +51,7 @@
       },
       {
         "name": "send_message",
-        "description": "Send a prompt to a running agent, as if typed in its tab.",
+        "description": "Send and submit a prompt in a running agent's tab. For a discovered Goose tab, sends terminal text followed by Enter.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -107,7 +107,7 @@
       },
       {
         "name": "stop_agent",
-        "description": "Stop an agent and close its tab.",
+        "description": "Stop an agent and close its herdr tab, including agents started outside these tools.",
         "input_schema": {
           "type": "object",
           "properties": {

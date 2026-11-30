@@ -14,7 +14,6 @@ type RuntimeStatus =
   | { status: "installing"; step: "runtime" | "launch"; mode: "install" | "update"; progress: number }
   | { status: "error"; error: string };
 type AgentsStatus = { state: "installing" | "ready" | "error"; message?: string };
-
 type Phase =
   | { kind: "starting" }
   | { kind: "connecting" }

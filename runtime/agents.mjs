@@ -177,7 +177,7 @@ function positiveInt(value) {
  * opencode never compacts. `input` is the whole context, so opencode keeps
  * its 20000-token compaction reserve instead of reserving a full reply.
  */
-export function withOpencodeProvider(config, baseURL, models) {
+export function withOpencodeProvider(config, baseURL, models, pomMcpUrl) {
   const next = { ...(config ?? {}) };
   if (!next.$schema) next.$schema = "https://opencode.ai/config.json";
   const providers = { ...(next.provider ?? {}) };
@@ -199,6 +199,20 @@ export function withOpencodeProvider(config, baseURL, models) {
     };
   }
   next.provider = providers;
+  const mcpIsObject = next.mcp && typeof next.mcp === "object" && !Array.isArray(next.mcp);
+  const mcp = mcpIsObject ? { ...next.mcp } : {};
+  if (pomMcpUrl) {
+    mcp.pom = {
+      type: "remote",
+      url: pomMcpUrl,
+      headers: { Authorization: "Bearer {env:POM_MCP_API_KEY}" },
+      enabled: true,
+    };
+    next.mcp = mcp;
+  } else if (mcpIsObject) {
+    delete mcp.pom;
+    next.mcp = mcp;
+  }
   const current = typeof next.model === "string" ? next.model : "";
   const stale = current.startsWith(`${PROVIDER}/`) && !modelIds.includes(current.slice(PROVIDER.length + 1));
   if (modelIds.length > 0 && (!current || stale)) next.model = `${PROVIDER}/${preferredModel(modelIds)}`;
@@ -459,7 +473,7 @@ export async function installAgents(context) {
 // --- Configuration ----------------------------------------------------------
 
 /** Configure only OpenCode's POM provider; do not touch other agents' settings. */
-export function configureAgents({ home, llmBaseUrl, models }) {
+export function configureAgents({ home, llmBaseUrl, models, pomMcpUrl }) {
   const configPath = join(home, ".config", "opencode", "opencode.json");
-  writeIfChanged(configPath, `${JSON.stringify(withOpencodeProvider(readJson(configPath), llmBaseUrl, models), null, 2)}\n`);
+  writeIfChanged(configPath, `${JSON.stringify(withOpencodeProvider(readJson(configPath), llmBaseUrl, models, pomMcpUrl), null, 2)}\n`);
 }

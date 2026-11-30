@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   createAgentRegistry,
+  discoverAgentTabs,
   mcpServerSource,
   outputSince,
   redactTokens,
@@ -45,6 +46,14 @@ function fakeHerdr() {
       },
       async focusTab(tab) {
         calls.push(["focusTab", tab]);
+      },
+      async sendTabText(pane, text) {
+        calls.push(["sendTabText", pane, text]);
+        panes.set(pane, `${panes.get(pane)}${text}\n`);
+      },
+      async paneInfo(pane) {
+        calls.push(["paneInfo", pane]);
+        return { process_info: { foreground_processes: [{ argv0: "goose" }] } };
       },
       async closeTab(tab) {
         calls.push(["closeTab", tab]);
@@ -87,6 +96,79 @@ test("start then read returns the pane output", async () => {
   assert.equal((await registry.read(started.id, first.cursor)).output, "line three");
   assert.deepEqual(registry.list().agents.map((agent) => agent.id), [started.id]);
   await assert.rejects(registry.start({ kind: "vim", task: "x" }), /kind must be/);
+});
+
+test("herdr discovery includes external pi, opencode, goose and later agent tabs", () => {
+  const discovered = discoverAgentTabs({
+    workspaceId: "w1",
+    tabs: [
+      { tab_id: "w1:t1", workspace_id: "w1", label: "pi" },
+      { tab_id: "w1:t2", workspace_id: "w1", label: "opencode" },
+      { tab_id: "w1:t3", workspace_id: "w1", label: "goose" },
+      { tab_id: "w1:t4", workspace_id: "w1", label: "review" },
+      { tab_id: "w2:t1", workspace_id: "w2", label: "other" },
+    ],
+    panes: [
+      { pane_id: "w1:p1", tab_id: "w1:t1" },
+      { pane_id: "w1:p2", tab_id: "w1:t2" },
+      { pane_id: "w1:p3", tab_id: "w1:t3" },
+      { pane_id: "w1:p4", tab_id: "w1:t4" },
+      { pane_id: "w2:p1", tab_id: "w2:t1" },
+    ],
+    agents: [
+      { pane_id: "w1:p1", name: "pi", kind: "pi", status: "idle" },
+      { pane_id: "w1:p2", name: "opencode", kind: "opencode", agent_status: "working" },
+      { pane_id: "w1:p4", name: "reviewer", kind: "claude", state: "blocked" },
+      { pane_id: "w2:p1", name: "outside", kind: "pi", status: "working" },
+    ],
+  });
+  assert.deepEqual(discovered.map(({ id, kind, name, status }) => ({ id, kind, name, status })), [
+    { id: "w1:p1", kind: "pi", name: "pi", status: "idle" },
+    { id: "w1:p2", kind: "opencode", name: "opencode", status: "working" },
+    { id: "w1:p3", kind: "goose", name: "goose", status: "unknown" },
+    { id: "w1:p4", kind: "claude", name: "reviewer", status: "blocked" },
+  ]);
+});
+
+test("external tabs can be listed, read, messaged, focused and stopped", async () => {
+  const { herdr, registry } = setup();
+  registry.syncExternalAgents([
+    { id: "w1:p1", name: "pi", kind: "pi", status: "idle", pane: "p1", tab: "t1" },
+    { id: "w1:p2", name: "goose", kind: "goose", status: "unknown", pane: "p2", tab: "t2" },
+  ]);
+  assert.deepEqual(registry.list().agents.map((agent) => agent.id), ["w1:p1", "w1:p2"]);
+  await registry.message("w1:p1", "continue the work");
+  assert.deepEqual(herdr.calls.at(-1), ["prompt", "p1", "continue the work"]);
+  await registry.message("w1:p2", "look for a fix");
+  assert.deepEqual(herdr.calls.at(-1), ["sendTabText", "p2", "look for a fix"]);
+  herdr.panes.set("p1", "first line\nsecond line\n");
+  assert.deepEqual(await registry.read("w1:p1", 1), { status: "working", output: "second line", cursor: 2 });
+  await registry.focus("w1:p2");
+  assert.deepEqual(herdr.calls.at(-1), ["focusTab", "t2"]);
+  await registry.stop("w1:p2");
+  assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t2"]);
+  assert.deepEqual(registry.list().agents.map((agent) => agent.id), ["w1:p1"]);
+});
+
+test("messages to a discovered Goose tab require Goose to be foreground", async () => {
+  const { herdr, registry } = setup();
+  herdr.ops.paneInfo = async (pane) => {
+    herdr.calls.push(["paneInfo", pane]);
+    return { process_info: { foreground_processes: [{ argv0: "bash" }] } };
+  };
+  registry.syncExternalAgents([
+    { id: "w1:p2", name: "goose", kind: "goose", status: "unknown", pane: "p2", tab: "t2" },
+  ]);
+  await assert.rejects(registry.message("w1:p2", "unsafe input"), (error) => error.status === 409);
+  assert.deepEqual(herdr.calls, [["paneInfo", "p2"]]);
+});
+
+test("a managed start hides its duplicate discovered tab", async () => {
+  const { registry } = setup();
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await registry.whenStarted(id);
+  registry.syncExternalAgents([{ id: "p1", name: "fixer", kind: "pi", status: "working", pane: "p1", tab: "t1" }]);
+  assert.deepEqual(registry.list().agents.map((agent) => agent.id), [id]);
 });
 
 test("send_message writes to the agent pane", async () => {
@@ -275,6 +357,65 @@ test("the pi extension registers both tools and ask_user waits for the answer", 
   assert.equal(result.content[0].text, "Yes");
 });
 
+test("pi exposes dynamic POM plugin tools and adds tools for @plugin mentions", async () => {
+  const requests = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = raw ? JSON.parse(raw) : undefined;
+    requests.push({ method: request.method, headers: request.headers, body });
+    if (request.method === "DELETE") return response.writeHead(200).end();
+    if (body?.method === "initialize") {
+      return response.writeHead(200, { "content-type": "application/json", "mcp-session-id": "pom-session" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } }));
+    }
+    if (body?.method === "notifications/initialized") return response.writeHead(202).end();
+    if (body?.method === "tools/call") {
+      const { name, arguments: args } = body.params;
+      const text = name === "pom.plugins"
+        ? "openmausbot - Talk to the bot team (6 tools)"
+        : name === "pom.plugin_tools"
+          ? "openmausbot.list_bots\nLists the bots.\ninput schema:\n{\\\"type\\\":\\\"object\\\"}"
+          : JSON.stringify({ name, args });
+      const reply = { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } };
+      return response.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "pom-session" })
+        .end(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const previousUrl = process.env.POM_MCP_URL;
+  const previousKey = process.env.POM_MCP_API_KEY;
+  process.env.POM_MCP_URL = `http://127.0.0.1:${server.address().port}/mcp`;
+  process.env.POM_MCP_API_KEY = "plugin-tools-key";
+  try {
+    const source = piExtensionSource(join(tmpdir(), "agent-tools.json"));
+    const module = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+    const tools = {};
+    const handlers = {};
+    module.default({
+      registerTool: (tool) => (tools[tool.name] = tool),
+      on: (event, handler) => (handlers[event] = handler),
+    });
+    assert.ok(tools.pom_plugins && tools.pom_plugin_tools && tools.pom_call);
+    const input = await handlers.input({ type: "input", text: "Use @openmausbot to list bots" });
+    assert.equal(input.action, "transform");
+    assert.match(input.text, /openmausbot\.list_bots - Lists the bots/);
+    const called = await tools.pom_call.execute("call", { tool: "openmausbot.list_bots", arguments: {} });
+    assert.match(called.content[0].text, /openmausbot\.list_bots/);
+    assert.equal(requests[0].body.method, "initialize");
+    assert.equal(requests.every((request) => request.headers.authorization === "Bearer plugin-tools-key"), true);
+    assert.equal(requests.find((request) => request.body?.method === "tools/call").body.params.name, "pom.plugins");
+    assert.equal(requests.some((request) => request.body?.method === "tools/call" && request.body.params.name === "pom.plugin_tools"), true);
+    assert.equal(requests.at(-1).headers["mcp-session-id"], "pom-session");
+    await handlers.session_shutdown();
+  } finally {
+    if (previousUrl === undefined) delete process.env.POM_MCP_URL; else process.env.POM_MCP_URL = previousUrl;
+    if (previousKey === undefined) delete process.env.POM_MCP_API_KEY; else process.env.POM_MCP_API_KEY = previousKey;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("a settle right after a prompt is not a finished turn until herdr saw it working", async () => {
   const { events, registry } = setup();
   await registry.start({ kind: "pi", task: "x" });
@@ -457,4 +598,15 @@ test("a stop while starting closes an existing tab at once and drops the token f
   await registry.stop(id);
   assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t1"]);
   assert.deepEqual(cancelled, ["p1"]);
+});
+
+test("discoverAgentTabs reads herdr's agent field as the kind", async () => {
+  const { discoverAgentTabs } = await import("../../runtime/agents-api.mjs");
+  const found = discoverAgentTabs({
+    workspaceId: "w5",
+    tabs: [{ tab_id: "w5:t8", label: "pi-notificacao", workspace_id: "w5" }],
+    panes: [{ pane_id: "w5:p8", tab_id: "w5:t8" }],
+    agents: [{ agent: "pi", agent_status: "done", name: "pi-1", pane_id: "w5:p8" }],
+  });
+  assert.deepEqual(found.map(({ id, kind, name, status }) => ({ id, kind, name, status })), [{ id: "w5:p8", kind: "pi", name: "pi-1", status: "done" }]);
 });

@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PLUGIN_DIR: &str = "harness";
+const LEGACY_POM_MCP_KEY_FILE: &str = "pom-mcp-api-key";
 
 /// Generation of the plugin data layout. When the value stored in
 /// `data/.data-epoch` differs, the next start wipes `data/` (private home,
@@ -39,9 +40,17 @@ pub struct Gateway {
     pub openai_base_url: String,
     pub api_key: String,
     pub workspace_root: Option<String>,
+    /// The per-plugin credential and endpoint for this node's `/mcp`.
+    pub mcp: Option<Mcp>,
     /// The node's loopback API for plugins: the launcher reads the plugins
     /// installed on this machine there (Goose's tab depends on it).
     pub host_api: Option<HostApi>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mcp {
+    pub url: String,
+    pub api_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,7 +82,8 @@ pub fn note_plugins_changed(data_dir: &Path, event_type: &str) -> bool {
 }
 
 impl Gateway {
-    /// Read `{"gateway": {"openai_base_url": "...", "api_key": "..."}}`.
+    /// Read the node's model gateway plus its optional, separately permissioned
+    /// MCP credential from `host.configure`.
     pub fn from_configure(request: &Value) -> Result<Self, String> {
         let gateway = &request["gateway"];
         let openai_base_url = gateway["openai_base_url"]
@@ -90,6 +100,22 @@ impl Gateway {
             Some(Value::String(_)) => None,
             Some(_) => return Err("workspace_root must be a string or null".into()),
         };
+        let mcp = request["mcp"]["url"]
+            .as_str()
+            .filter(|url| {
+                url.starts_with("http://127.0.0.1:")
+                    || url.starts_with("http://localhost:")
+                    || url.starts_with("http://[::1]:")
+            })
+            .zip(
+                request["mcp"]["api_key"]
+                    .as_str()
+                    .filter(|key| !key.trim().is_empty()),
+            )
+            .map(|(url, api_key)| Mcp {
+                url: url.trim_end_matches('/').to_owned(),
+                api_key: api_key.to_owned(),
+            });
         let host_api = request["host_api"]["base_url"]
             .as_str()
             .filter(|url| {
@@ -110,6 +136,7 @@ impl Gateway {
             openai_base_url: openai_base_url.to_owned(),
             api_key: api_key.to_owned(),
             workspace_root,
+            mcp,
             host_api,
         })
     }
@@ -324,6 +351,7 @@ impl Supervisor {
             return Err("this build does not bundle the harness runtime".into());
         }
         let base = plugin_directory()?;
+        let _ = fs::remove_file(base.join(LEGACY_POM_MCP_KEY_FILE));
         reset_data_for_epoch(&base.join("data"), DATA_EPOCH)?;
         let root = base.join("runtime");
         self.set_status(
@@ -349,6 +377,22 @@ impl Supervisor {
             .env("HARNESS_POM_DATA_DIR", base.join("data"))
             .env("HARNESS_POM_LLM_BASE_URL", &gateway.openai_base_url)
             .env("HARNESS_POM_LLM_API_KEY", &gateway.api_key)
+            .env(
+                "HARNESS_POM_MCP_URL",
+                gateway
+                    .mcp
+                    .as_ref()
+                    .map(|mcp| mcp.url.as_str())
+                    .unwrap_or(""),
+            )
+            .env(
+                "HARNESS_POM_MCP_API_KEY",
+                gateway
+                    .mcp
+                    .as_ref()
+                    .map(|mcp| mcp.api_key.as_str())
+                    .unwrap_or(""),
+            )
             .env(
                 "HARNESS_POM_WORKSPACE_ROOT",
                 gateway.workspace_root.as_deref().unwrap_or(""),
@@ -711,6 +755,29 @@ mod tests {
     }
 
     #[test]
+    fn mcp_credential_is_read_separately_and_remote_mcp_is_ignored() {
+        let gateway = Gateway::from_configure(&json!({
+            "gateway": {"openai_base_url": "http://127.0.0.1:8080/v1", "api_key": "chat-key"},
+            "mcp": {"url": "http://127.0.0.1:8080/mcp", "api_key": "plugin-tools-key"}
+        }))
+        .unwrap();
+        assert_eq!(gateway.api_key, "chat-key");
+        assert_eq!(
+            gateway.mcp,
+            Some(Mcp {
+                url: "http://127.0.0.1:8080/mcp".into(),
+                api_key: "plugin-tools-key".into(),
+            })
+        );
+        let remote = Gateway::from_configure(&json!({
+            "gateway": {"openai_base_url": "http://127.0.0.1:8080/v1", "api_key": "chat-key"},
+            "mcp": {"url": "https://example.com/mcp", "api_key": "secret"}
+        }))
+        .unwrap();
+        assert_eq!(remote.mcp, None);
+    }
+
+    #[test]
     fn plugin_events_touch_the_listing_stamp() {
         let dir = std::env::temp_dir().join(format!("harness-stamp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -731,6 +798,7 @@ mod tests {
                 openai_base_url: "http://127.0.0.1:8080/v1".into(),
                 api_key: "sk-1".into(),
                 workspace_root: None,
+                mcp: None,
                 host_api: None,
             })
         );

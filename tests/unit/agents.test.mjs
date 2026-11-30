@@ -159,6 +159,19 @@ test("the stable model name wins over the per-deployment alias", () => {
   assert.equal(preferredModel(["only@d-1"]), "only@d-1");
 });
 
+test("opencode: the POM MCP entry is managed without replacing other servers", () => {
+  const configured = withOpencodeProvider({ mcp: { mine: { type: "remote", url: "https://example.test/mcp" } } }, "u", [], "http://127.0.0.1:8080/mcp");
+  assert.deepEqual(configured.mcp.mine, { type: "remote", url: "https://example.test/mcp" });
+  assert.deepEqual(configured.mcp.pom, {
+    type: "remote",
+    url: "http://127.0.0.1:8080/mcp",
+    headers: { Authorization: "Bearer {env:POM_MCP_API_KEY}" },
+    enabled: true,
+  });
+  const disabled = withOpencodeProvider(configured, "u", [], undefined);
+  assert.deepEqual(disabled.mcp, { mine: { type: "remote", url: "https://example.test/mcp" } });
+});
+
 test("opencode: only the pom provider is managed, the user's providers and choice stay", () => {
   const user = {
     provider: { mine: { npm: "@ai-sdk/openai-compatible", options: { baseURL: "http://x/v1" } } },

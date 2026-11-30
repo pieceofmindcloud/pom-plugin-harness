@@ -8,9 +8,11 @@ import {
   gooseAsset,
   gooseEnabled,
   gooseProviderJson,
+  gooseProcessRunning,
   gooseWrapper,
   installedPlugins,
   verifyDigest,
+  withPomMcpExtension,
 } from "../../runtime/goose.mjs";
 
 test("goose agent enabled only when the goose plugin is installed", () => {
@@ -18,6 +20,13 @@ test("goose agent enabled only when the goose plugin is installed", () => {
   assert.equal(gooseEnabled({ plugins: [{ code: "harness", version: "0.4.0" }] }), false);
   assert.equal(gooseEnabled(undefined), false);
   assert.equal(gooseEnabled({ plugins: "nope" }), false);
+});
+
+test("Goose tab input is allowed only while Goose is a foreground process", () => {
+  assert.equal(gooseProcessRunning({ process_info: { foreground_processes: [{ argv0: "/usr/bin/goose" }] } }), true);
+  assert.equal(gooseProcessRunning({ foreground_processes: [{ cmdline: ["C:\\\\Program Files\\\\Goose\\\\goose.exe", "session"] }] }), true);
+  assert.equal(gooseProcessRunning({ process_info: { foreground_processes: [{ argv0: "bash" }] } }), false);
+  assert.equal(gooseProcessRunning({ process_info: { foreground_processes: [] } }), false);
 });
 
 test("installed plugins are read from the file the plugin writes, missing means none", () => {
@@ -44,6 +53,25 @@ test("a download with the wrong digest is refused", () => {
   const abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
   assert.doesNotThrow(() => verifyDigest(Buffer.from("abc"), abc));
   assert.throws(() => verifyDigest(Buffer.from("abd"), abc), /digest/);
+});
+
+test("Goose's remote POM MCP entry preserves other extensions and removes itself without a key", () => {
+  const original = { extensions: { mine: { type: "stdio", cmd: "mine", enabled: true } }, theme: "dark" };
+  const configured = withPomMcpExtension(original, "http://127.0.0.1:8080/mcp");
+  assert.deepEqual(configured.extensions.mine, original.extensions.mine);
+  assert.deepEqual(configured.extensions.pom, {
+    enabled: true,
+    type: "streamable_http",
+    name: "pom",
+    description: "Access plugins installed on this POM node",
+    uri: "http://127.0.0.1:8080/mcp",
+    headers: { Authorization: "Bearer $POM_MCP_API_KEY" },
+    env_keys: ["POM_MCP_API_KEY"],
+    timeout: 30,
+  });
+  const disabled = withPomMcpExtension(configured, undefined);
+  assert.deepEqual(disabled.extensions, original.extensions);
+  assert.equal(disabled.theme, "dark");
 });
 
 test("goose provider points at POM and the key stays in env", () => {

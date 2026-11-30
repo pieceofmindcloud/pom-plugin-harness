@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { gooseProcessRunning } from "./goose.mjs";
 
 // Coding agents run on request (the plugin's MCP tools) and the tools those
 // agents get to reach the operator (notify_user, ask_user).
@@ -82,6 +83,34 @@ export function outputSince(output, since) {
   return { output: text, cursor: total };
 }
 
+/** Agent tabs the launcher can expose, including pi/OpenCode/Goose tabs started outside its tools. */
+export function discoverAgentTabs({ workspaceId, tabs = [], panes = [], agents = [] } = {}) {
+  const labels = new Map([["pi", "pi"], ["opencode", "opencode"], ["goose", "goose"]]);
+  const tabById = new Map(tabs
+    .filter((tab) => !workspaceId || tab.workspace_id === workspaceId)
+    .map((tab) => [tab.tab_id, tab]));
+  const agentsByPane = new Map(agents.filter((agent) => agent?.pane_id).map((agent) => [agent.pane_id, agent]));
+  const discovered = [];
+  for (const pane of panes) {
+    const tab = tabById.get(pane.tab_id);
+    if (!tab?.tab_id || !pane?.pane_id) continue;
+    const agent = agentsByPane.get(pane.pane_id);
+    const label = typeof tab.label === "string" ? tab.label : "";
+    if (!agent && !labels.has(label.toLowerCase())) continue;
+    const kind = (typeof agent?.agent === "string" ? agent.agent : undefined) ?? agent?.kind ?? agent?.agent_kind ?? labels.get(label.toLowerCase()) ?? "unknown";
+    const status = agent?.agent_status ?? agent?.status ?? agent?.state ?? "unknown";
+    discovered.push({
+      id: pane.pane_id,
+      kind: String(kind),
+      name: String(agent?.name ?? label ?? pane.pane_id),
+      status: String(status),
+      pane: pane.pane_id,
+      tab: tab.tab_id,
+    });
+  }
+  return discovered;
+}
+
 /** `[option, ...]` (1-3 strings) as notice actions `opt_1`..`opt_3`. */
 export function askActions(options) {
   if (!Array.isArray(options) || options.length < 1 || options.length > 3) {
@@ -116,6 +145,8 @@ export function createAgentRegistry({
   now = () => Date.now(),
 }) {
   const agents = new Map();
+  /** Live agent tabs discovered in herdr, including tabs started outside these tools. */
+  const externalAgents = new Map();
   /** notice_id -> { actions, agentId, droppedAt, answer?, waiters: Set<fn> } */
   const questions = new Map();
   /** caller id -> timestamps of its recent notify_user/ask_user calls */
@@ -136,11 +167,18 @@ export function createAgentRegistry({
   const openQuestions = (agentId) => [...questions.values()].some((question) => question.agentId === agentId && !question.answer);
 
   const get = (id) => {
-    const agent = agents.get(String(id ?? ""));
+    const key = String(id ?? "");
+    const agent = agents.get(key) ?? externalAgents.get(key);
     if (!agent) throw new AgentError(404, `no agent ${id}`);
     return agent;
   };
-  const describe = (agent) => ({ id: agent.id, name: agent.name, kind: agent.kind, status: agent.status, started_at: agent.startedAt });
+  const describe = (agent) => ({
+    id: agent.id,
+    name: agent.name,
+    kind: agent.kind,
+    status: agent.status,
+    ...(agent.startedAt && { started_at: agent.startedAt }),
+  });
   const send = async (type, agent, summary, notify) => {
     const payload = { agent: agent.id, name: agent.name, summary };
     try {
@@ -163,7 +201,25 @@ export function createAgentRegistry({
     },
 
     list() {
-      return { agents: [...agents.values()].map(describe) };
+      const managedPanes = new Set([...agents.values()].map((agent) => agent.pane).filter(Boolean));
+      const external = [...externalAgents.values()].filter((agent) => !managedPanes.has(agent.pane));
+      return { agents: [...agents.values(), ...external].map(describe) };
+    },
+
+    /** Replace the discoverable tabs with the latest herdr snapshot. */
+    syncExternalAgents(records) {
+      externalAgents.clear();
+      for (const record of records ?? []) {
+        if (!record || typeof record.id !== "string" || !record.id || typeof record.pane !== "string" || !record.pane) continue;
+        if (agents.has(record.id)) continue;
+        externalAgents.set(record.id, {
+          ...record,
+          external: true,
+          name: String(record.name ?? record.id),
+          kind: String(record.kind ?? "unknown"),
+          status: String(record.status ?? "unknown"),
+        });
+      }
     },
 
     async start({ kind, task, name } = {}) {
@@ -229,7 +285,11 @@ export function createAgentRegistry({
       const agent = get(id);
       if (typeof text !== "string" || !text.trim()) throw new AgentError(400, "text is required");
       if (agent.status === "exited" || agent.status === "failed" || agent.status === "starting") throw new AgentError(409, `agent ${agent.id} is ${agent.status}`);
-      await ops.prompt(agent.pane, text);
+      if (agent.external && agent.kind === "goose") {
+        const pane = await ops.paneInfo?.(agent.pane);
+        if (!gooseProcessRunning(pane)) throw new AgentError(409, "Goose is not the foreground process in this tab");
+        await ops.sendTabText(agent.pane, text);
+      } else await ops.prompt(agent.pane, text);
       agent.status = "working";
       agent.notified = false;
       agent.sawWorking = false;
@@ -255,7 +315,8 @@ export function createAgentRegistry({
 
     async stop(id) {
       const agent = get(id);
-      agents.delete(agent.id);
+      if (agent.external) externalAgents.delete(agent.id);
+      else agents.delete(agent.id);
       agent.cancelled = true;
       // Still starting: close the tab if it exists already; the background
       // start also checks the flag at its next step.
@@ -456,6 +517,34 @@ const TOOL_SCHEMAS = {
     required: ["question", "options"],
   },
 };
+const POM_MCP_TOOLS = {
+  pom_plugins: {
+    description: "List the plugins on this POM node that offer tools.",
+    parameters: { type: "object", properties: {} },
+    name: "pom.plugins",
+  },
+  pom_plugin_tools: {
+    description: "Describe a plugin's tools and schemas without opening it. Use pom_call to call one.",
+    parameters: {
+      type: "object",
+      properties: { code: { type: "string", description: "The plugin code from pom_plugins" } },
+      required: ["code"],
+    },
+    name: "pom.plugin_tools",
+  },
+  pom_call: {
+    description: "Call a POM plugin tool by its full name, such as openmausbot.list_bots.",
+    parameters: {
+      type: "object",
+      properties: {
+        tool: { type: "string", description: "The full tool name from pom_plugin_tools" },
+        arguments: { type: "object", description: "The tool arguments" },
+      },
+      required: ["tool"],
+    },
+    name: "pom.call",
+  },
+};
 
 /**
  * The code shared by the pi extension and the MCP server: reads the
@@ -493,6 +582,108 @@ async function runHarnessTool(name, args) {
 }
 
 /** `~/.pi/agent/extensions/pom-harness-tools.ts`: notify_user and ask_user for pi. */
+export function pomMcpClientSource() {
+  const specs = Object.fromEntries(Object.entries(POM_MCP_TOOLS).map(([key, tool]) => [key, { name: tool.name }]));
+  return `const POM_MCP_TOOL_SPECS = ${JSON.stringify(specs)};
+const POM_MCP_URL = process.env.POM_MCP_URL || "";
+const POM_MCP_KEY = process.env.POM_MCP_API_KEY || "";
+class PomMcpClient {
+  constructor() { this.sessionId = undefined; this.protocolVersion = "2025-06-18"; this.nextId = 0; this.connecting = undefined; }
+  get enabled() { return Boolean(POM_MCP_URL && POM_MCP_KEY); }
+  async send(message) {
+    const headers = {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      authorization: "Bearer " + POM_MCP_KEY,
+    };
+    if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
+    if (this.sessionId && this.protocolVersion) headers["mcp-protocol-version"] = this.protocolVersion;
+    const response = await fetch(POM_MCP_URL, { method: "POST", headers, body: JSON.stringify(message) });
+    const sessionId = response.headers.get("mcp-session-id");
+    if (sessionId) this.sessionId = sessionId;
+    const body = await response.text();
+    if (!response.ok) {
+      const error = new Error("POM MCP HTTP " + response.status + (body ? ": " + body.slice(0, 500) : ""));
+      error.status = response.status;
+      throw error;
+    }
+    if (!body.trim()) return undefined;
+    const data = body.split(/\\r?\\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim());
+    const messages = (data.length ? data : [body]).map((text) => { try { return JSON.parse(text); } catch { return undefined; } }).filter(Boolean);
+    const value = messages.find((entry) => message.id !== undefined && entry.id === message.id) ?? messages.at(-1);
+    if (!value) throw new Error("POM MCP returned no JSON-RPC response");
+    if (value.error) throw new Error(value.error.message || "POM MCP request failed");
+    return value.result;
+  }
+  async initialize() {
+    if (this.sessionId) return;
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
+      const result = await this.send({
+        jsonrpc: "2.0", id: ++this.nextId, method: "initialize",
+        params: { protocolVersion: this.protocolVersion, capabilities: {}, clientInfo: { name: "pom-harness-pi", version: "1" } },
+      });
+      if (!this.sessionId) throw new Error("POM MCP did not return a session id");
+      if (result?.protocolVersion) this.protocolVersion = result.protocolVersion;
+      await this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    })();
+    try { await this.connecting; } finally { this.connecting = undefined; }
+  }
+  async callTool(name, args) {
+    if (!this.enabled) throw new Error("POM plugin tools are not configured");
+    const call = () => this.send({ jsonrpc: "2.0", id: ++this.nextId, method: "tools/call", params: { name, arguments: args } });
+    await this.initialize();
+    try { return await call(); }
+    catch (error) {
+      if (!this.sessionId || ![400, 404].includes(error.status)) throw error;
+      this.sessionId = undefined;
+      await this.initialize();
+      return call();
+    }
+  }
+  async close() {
+    if (!this.sessionId) return;
+    try {
+      await fetch(POM_MCP_URL, { method: "DELETE", headers: { authorization: "Bearer " + POM_MCP_KEY, "mcp-session-id": this.sessionId, "mcp-protocol-version": this.protocolVersion }, signal: AbortSignal.timeout(1500) });
+    } catch {}
+    this.sessionId = undefined;
+  }
+}
+const pomMcp = new PomMcpClient();
+async function pomMcpText(name, args) {
+  const result = await pomMcp.callTool(name, args);
+  return (result?.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\\n");
+}
+async function runPomMcpTool(name, params) {
+  const spec = POM_MCP_TOOL_SPECS[name];
+  const args = name === "pom_plugin_tools" ? { code: params.code }
+    : name === "pom_call" ? { tool: params.tool, arguments: params.arguments ?? {} }
+      : {};
+  const result = await pomMcp.callTool(spec.name, args);
+  return { content: result?.content?.length ? result.content : [{ type: "text", text: "POM returned no content." }], details: {} };
+}
+async function pomPluginMention(event) {
+  if (typeof event.text !== "string") return { action: "continue" };
+  const mentions = [...new Set((event.text.match(/@([a-z][a-z0-9_-]{0,47})/gi) || []).map((match) => match.slice(1).toLowerCase()))];
+  if (!pomMcp.enabled || mentions.length === 0) return { action: "continue" };
+  try {
+    const listing = await pomMcpText("pom.plugins", {});
+    const available = new Set([...listing.matchAll(/^([a-z][a-z0-9_-]{0,47})\\s+-/gmi)].map((match) => match[1].toLowerCase()));
+    const sections = [];
+    for (const code of mentions.filter((mention) => available.has(mention))) {
+      const described = await pomMcpText("pom.plugin_tools", { code });
+      const tools = described.split(/\\n\\s*\\n/).map((block) => block.split(/\\r?\\n/).slice(0, 2).join(" - ")).filter(Boolean).slice(0, 8);
+      if (tools.length) sections.push(code + ": " + tools.join("; "));
+    }
+    if (!sections.length) return { action: "continue" };
+    return { action: "transform", text: "POM plugin tools for this request (call with pom_call):\\n" + sections.join("\\n") + "\\n\\n" + event.text, ...(event.images && { images: event.images }) };
+  } catch {
+    return { action: "continue" };
+  }
+}
+`;
+}
+
 export function piExtensionSource(endpointFile) {
   const tools = Object.keys(TOOL_SCHEMAS).map((name) => `  pi.registerTool({
     name: ${JSON.stringify(name)},
@@ -503,10 +694,23 @@ export function piExtensionSource(endpointFile) {
       return { content: [{ type: "text", text: await runHarnessTool(${JSON.stringify(name)}, params) }], details: {} };
     },
   });`).join("\n");
+  const pomTools = Object.entries(POM_MCP_TOOLS).map(([name, tool]) => `    pi.registerTool({
+      name: ${JSON.stringify(name)},
+      label: ${JSON.stringify(name)},
+      description: ${JSON.stringify(tool.description)},
+      parameters: ${JSON.stringify(tool.parameters)},
+      async execute(_id, params) { return await runPomMcpTool(${JSON.stringify(name)}, params); },
+    });`).join("\n");
   return `// Written by the POM harness plugin on every start; edits are replaced.
 ${agentToolsClientSource(endpointFile)}
+${pomMcpClientSource()}
 export default function (pi) {
 ${tools}
+  if (pomMcp.enabled) {
+${pomTools}
+    pi.on("input", async (event) => pomPluginMention(event));
+    pi.on("session_shutdown", async () => pomMcp.close());
+  }
 }
 `;
 }

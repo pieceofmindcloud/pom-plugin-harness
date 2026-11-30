@@ -38,7 +38,7 @@ import {
   parsePomModels,
   preferredModel,
 } from "./agents.mjs";
-import { createAgentRegistry, mcpServerSource, tokenSetup, piExtensionSource, routeAgents, withHarnessMcp } from "./agents-api.mjs";
+import { createAgentRegistry, discoverAgentTabs, mcpServerSource, tokenSetup, piExtensionSource, routeAgents, withHarnessMcp } from "./agents-api.mjs";
 import { GOOSE_TAB, configureGoose, ensureGoose, gooseEnabled, installedPlugins, removeGooseCommand } from "./goose.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -50,6 +50,9 @@ const home = join(dataDir, "home");
 const binDir = join(dataDir, "bin");
 const llmBaseUrl = (env.HARNESS_POM_LLM_BASE_URL || "").replace(/\/+$/, "");
 const llmApiKey = env.HARNESS_POM_LLM_API_KEY || "";
+const pomMcpUrl = (env.HARNESS_POM_MCP_URL || "").replace(/\/+$/, "");
+const pomMcpApiKey = env.HARNESS_POM_MCP_API_KEY || "";
+const pomMcpEnabled = Boolean(pomMcpUrl && pomMcpApiKey);
 const workspaceRoot = env.HARNESS_POM_WORKSPACE_ROOT || "";
 /**
  * Where pi and every agent start: the POM's shared projects workspace (Storage
@@ -150,6 +153,10 @@ export function privateEnv(options) {
     PI_CODING_AGENT_DIR: paths.join(options.home, ".pi", "agent"),
     POM_API_KEY: options.apiKey,
   });
+  if (options.pomMcpUrl && options.pomMcpApiKey) {
+    result.POM_MCP_URL = options.pomMcpUrl;
+    result.POM_MCP_API_KEY = options.pomMcpApiKey;
+  }
   if (windows) {
     result.APPDATA = appData;
     result.LOCALAPPDATA = paths.join(options.home, "AppData", "Local");
@@ -741,6 +748,19 @@ async function pomWorkspace(runEnv) {
   return (listed.workspaces ?? []).find((entry) => entry.label === "POM") ?? listed.workspaces?.[0];
 }
 
+/** Create an agent tab through the same herdr tab API used by the terminal's New action. */
+async function createAgentTab(runEnv, label) {
+  const pom = await pomWorkspace(runEnv);
+  if (!pom) throw new Error("no POM workspace in herdr");
+  const created = await herdrJson(runEnv, [
+    "tab", "create", "--workspace", pom.workspace_id, "--cwd", workspace, "--label", label, "--no-focus",
+  ]);
+  const tab = created.tab?.tab_id ?? created.tab_id;
+  const pane = created.root_pane?.pane_id;
+  if (!tab || !pane) throw new Error("herdr did not return the new tab and pane");
+  return { tab, pane };
+}
+
 /** pi's tab carries herdr's numbered default label until it is named like the agent tabs. */
 async function namePiTab(runEnv) {
   const pom = await pomWorkspace(runEnv);
@@ -760,10 +780,9 @@ async function openAgentTabs(runEnv, kinds) {
   const toStart = [];
   for (const agent of AGENTS.filter((entry) => kinds.includes(entry.kind))) {
     const existing = (listed.tabs ?? []).find((tab) => tab.workspace_id === pom.workspace_id && tab.label === agent.label);
-    const tab = existing ?? await herdrJson(runEnv, [
-      "tab", "create", "--workspace", pom.workspace_id, "--cwd", workspace, "--label", agent.label, "--no-focus",
-    ]);
-    const pane = existing ? (panes.panes ?? []).find((item) => item.tab_id === tab.tab_id)?.pane_id : tab.root_pane.pane_id;
+    const created = existing ? undefined : await createAgentTab(runEnv, agent.label);
+    const tab = existing ?? { tab_id: created.tab };
+    const pane = existing ? (panes.panes ?? []).find((item) => item.tab_id === tab.tab_id)?.pane_id : created.pane;
     if (!pane) throw new Error(`${agent.label} tab has no pane`);
     if (!active.has(pane)) toStart.push({ agent, pane });
   }
@@ -838,7 +857,7 @@ async function startAgents(runEnv, models) {
     log(obsolete ? "migrated agent choice to opencode" : "selecting opencode automatically");
   }
 
-  const context = { home, llmBaseUrl };
+  const context = { home, llmBaseUrl, pomMcpUrl: pomMcpEnabled ? pomMcpUrl : undefined };
   let latestModels = models;
   let applied;
   let queue = Promise.resolve();
@@ -953,7 +972,11 @@ function startGoose(runEnv, models) {
       return;
     }
     binary ??= await ensureGoose({ dir: join(dataDir, "goose"), log });
-    configureGoose({ root: join(dataDir, "goose-root"), binDir, binary, llmBaseUrl, models: latestModels, windows: isWindows });
+    configureGoose({
+      root: join(dataDir, "goose-root"), binDir, binary, llmBaseUrl, models: latestModels, windows: isWindows,
+      pomMcpUrl: pomMcpEnabled ? pomMcpUrl : undefined,
+      yaml: require("yaml"),
+    });
     await openGooseTab(runEnv, firstPass);
     firstPass = false;
     log(`goose ${binary ? "ready" : "unavailable"}`);
@@ -967,7 +990,11 @@ function startGoose(runEnv, models) {
     modelsChanged(next) {
       latestModels = next;
       queue = queue.then(() => {
-        if (binary) configureGoose({ root: join(dataDir, "goose-root"), binDir, binary, llmBaseUrl, models: next, windows: isWindows });
+        if (binary) configureGoose({
+          root: join(dataDir, "goose-root"), binDir, binary, llmBaseUrl, models: next, windows: isWindows,
+          pomMcpUrl: pomMcpEnabled ? pomMcpUrl : undefined,
+          yaml: require("yaml"),
+        });
       });
     },
     stop() {
@@ -1046,10 +1073,7 @@ function startAgentRegistry(runEnv) {
   rmSync(agentEnvDir, { recursive: true, force: true });
   const ops = {
     async createTab(label) {
-      const pom = await pomWorkspace(runEnv);
-      if (!pom) throw new Error("no POM workspace in herdr");
-      const tab = await herdrJson(runEnv, ["tab", "create", "--workspace", pom.workspace_id, "--cwd", workspace, "--label", label, "--no-focus"]);
-      return { tab: tab.tab?.tab_id ?? tab.tab_id, pane: tab.root_pane.pane_id };
+      return createAgentTab(runEnv, label);
     },
     // The pane's shell gets the agent's own token before the agent starts, so
     // its notify_user/ask_user calls name it (herdr has no per-pane env).
@@ -1083,9 +1107,14 @@ function startAgentRegistry(runEnv) {
       const code = reply?.pane?.exit_code ?? reply?.exit_code;
       return Number.isInteger(code) ? code : undefined;
     },
+    paneInfo: (pane) => herdrJson(runEnv, ["pane", "get", pane], ROUTE_HERDR_MS),
     // A tool call answers within 10 s: the herdr calls a tool route makes
     // give up after ROUTE_HERDR_MS (the start runs in the background).
     prompt: (pane, text) => herdrJson(runEnv, ["agent", "prompt", pane, text], ROUTE_HERDR_MS),
+    async sendTabText(pane, text) {
+      await herdrJson(runEnv, ["pane", "send-text", pane, text], ROUTE_HERDR_MS);
+      await herdrJson(runEnv, ["pane", "send-keys", pane, "enter"], ROUTE_HERDR_MS);
+    },
     readPane: async (pane) => paneText(await herdr(runEnv, ["pane", "read", pane, "--source", "recent", "--lines", "1000"], ROUTE_HERDR_MS)),
     focusTab: (tab) => herdrJson(runEnv, ["tab", "focus", tab], ROUTE_HERDR_MS),
     closeTab: (tab) => herdr(runEnv, ["tab", "close", tab], ROUTE_HERDR_MS),
@@ -1093,12 +1122,25 @@ function startAgentRegistry(runEnv) {
   const registry = createAgentRegistry({ ops, postEvent: postPluginEvent, log });
   let polling = false;
   const timer = setInterval(async () => {
-    if (polling || registry.list().agents.length === 0) return;
+    if (polling) return;
     polling = true;
     try {
-      await registry.observe(agentStates(await herdrJson(runEnv, ["agent", "list"])));
+      const pom = await pomWorkspace(runEnv);
+      if (!pom) return;
+      const [tabReply, paneReply, agentReply] = await Promise.all([
+        herdrJson(runEnv, ["tab", "list", "--workspace", pom.workspace_id]),
+        herdrJson(runEnv, ["pane", "list", "--workspace", pom.workspace_id]),
+        herdrJson(runEnv, ["agent", "list"]),
+      ]);
+      registry.syncExternalAgents(discoverAgentTabs({
+        workspaceId: pom.workspace_id,
+        tabs: tabReply.tabs ?? [],
+        panes: paneReply.panes ?? [],
+        agents: agentReply.agents ?? [],
+      }));
+      await registry.observe(agentStates(agentReply));
     } catch (error) {
-      log(`agent states unavailable: ${error.message}`);
+      log(`agent tabs unavailable: ${error.message}`);
     } finally {
       polling = false;
     }
@@ -1141,7 +1183,11 @@ async function main() {
   const socket = socketPath(home);
   if (socket) mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
   const shell = pickShell();
-  const runEnv = privateEnv({ base: env, home, binDir, herdrBin, shell, apiKey: llmApiKey, socket });
+  const runEnv = privateEnv({
+    base: env, home, binDir, herdrBin, shell, apiKey: llmApiKey, socket,
+    pomMcpUrl: pomMcpEnabled ? pomMcpUrl : undefined,
+    pomMcpApiKey: pomMcpEnabled ? pomMcpApiKey : undefined,
+  });
   writePiWrapper();
   installBrowserSkills();
   writeWindowsPaneShell(shell, runEnv);

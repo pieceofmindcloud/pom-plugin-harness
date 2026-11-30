@@ -16,6 +16,7 @@ node_version="${PI_NODE_VERSION:-24.9.0}"
 # node-pty 1.2 ships prebuilt addons for Linux, macOS and Windows.
 node_pty_version="1.2.0-beta.15"
 ws_version="8.21.3"
+yaml_version="2.8.1"
 output="${root}/build"
 opencode_version="${OPENCODE_VERSION:-latest}"
 
@@ -126,7 +127,8 @@ cat > "$stage/app/package.json" <<JSON
   "dependencies": {
     "@earendil-works/pi-coding-agent": "${pi_resolved}",
     "node-pty": "${node_pty_version}",
-    "ws": "${ws_version}"
+    "ws": "${ws_version}",
+    "yaml": "${yaml_version}"
   }
 }
 JSON

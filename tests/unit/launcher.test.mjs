@@ -92,6 +92,8 @@ test("herdr and pi get a private environment, never the host's herdr session", (
     herdrBin: "/data/harness/runtime/abc/bin/herdr",
     shell: "/bin/bash",
     apiKey: "sk-pom",
+    pomMcpUrl: "http://127.0.0.1:8080/mcp",
+    pomMcpApiKey: "mcp-key",
     socket: "/data/harness/data/home/herdr.sock",
   });
   assert.equal(result.HOME, "/data/harness/data/home");
@@ -100,6 +102,8 @@ test("herdr and pi get a private environment, never the host's herdr session", (
   assert.equal(result.HERDR_PANE_ID, undefined);
   assert.equal(result.OPENAI_API_KEY, undefined);
   assert.equal(result.POM_API_KEY, "sk-pom");
+  assert.equal(result.POM_MCP_URL, "http://127.0.0.1:8080/mcp");
+  assert.equal(result.POM_MCP_API_KEY, "mcp-key");
   assert.equal(result.LANG, "pt_BR.UTF-8");
   assert.ok(result.PATH.startsWith("/data/harness/data/bin:/data/harness/runtime/abc/bin:"));
   assert.ok(!result.PATH.includes("/opt/homebrew"));
@@ -112,6 +116,7 @@ test("AXI gets container-only Chrome flags without disabling the host's sandbox"
   const options = { platform: "linux", base: {}, home: "/home/agent", binDir: "/bin", herdrBin: "/bin/herdr", apiKey: "test" };
   assert.equal(privateEnv({ ...options, container: true }).CHROME_DEVTOOLS_AXI_CHROME_ARGS, "--no-sandbox --disable-dev-shm-usage");
   assert.equal(privateEnv({ ...options, container: false }).CHROME_DEVTOOLS_AXI_CHROME_ARGS, undefined);
+  assert.equal(privateEnv(options).POM_MCP_API_KEY, undefined, "a missing MCP key is never passed to panes");
   assert.equal(privateEnv({ ...options, platform: "darwin", container: true }).CHROME_DEVTOOLS_AXI_CHROME_ARGS, undefined);
   assert.equal(privateEnv({ ...options, container: false, base: { CHROME_DEVTOOLS_AXI_CHROME_ARGS: "--remote-debugging-port=9999" } }).CHROME_DEVTOOLS_AXI_CHROME_ARGS, undefined, "do not leak ambient browser settings");
 });

@@ -15,6 +15,9 @@ stage="$root/build/runtime-$platform"
   echo "dev-runtime: $stage is missing; run scripts/fetch-runtime.sh --platform $platform once" >&2
   exit 2
 }
+if [[ -x "$stage/bin/node" && ! -d "$stage/app/node_modules/yaml" ]]; then
+  "$stage/bin/node" "$stage/npm/bin/npm-cli.js" install --prefix "$stage/app" --no-save --omit=dev --ignore-scripts --no-audit --no-fund yaml@2.8.1
+fi
 
 scripts=(launcher.mjs agents.mjs agents-api.mjs agent-setup.mjs goose.mjs browser-skill.md)
 excludes=()
