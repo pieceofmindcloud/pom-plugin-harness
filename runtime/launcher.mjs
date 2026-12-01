@@ -761,6 +761,22 @@ async function createAgentTab(runEnv, label) {
   return { tab, pane };
 }
 
+/**
+ * An agent started through the tools gets a herdr workspace of its own (a
+ * space in herdr's sidebar), not a tab of the POM workspace, so each one is a
+ * terminal the person finds by name beside POM.
+ */
+async function createAgentSpace(runEnv, label) {
+  const created = await herdrJson(runEnv, [
+    "workspace", "create", "--cwd", workspace, "--label", label, "--no-focus",
+  ]);
+  const space = created.workspace?.workspace_id ?? created.workspace_id;
+  const tab = created.tab?.tab_id ?? created.tab_id;
+  const pane = created.root_pane?.pane_id;
+  if (!space || !tab || !pane) throw new Error("herdr did not return the new workspace, tab and pane");
+  return { space, tab, pane };
+}
+
 /** pi's tab carries herdr's numbered default label until it is named like the agent tabs. */
 async function namePiTab(runEnv) {
   const pom = await pomWorkspace(runEnv);
@@ -1071,9 +1087,13 @@ export function agentStates(listed) {
 function startAgentRegistry(runEnv) {
   // Token files a previous run left behind (a start it never finished).
   rmSync(agentEnvDir, { recursive: true, force: true });
+  // The workspace of each agent tab the tools created, closed and focused with it.
+  const spaces = new Map();
   const ops = {
     async createTab(label) {
-      return createAgentTab(runEnv, label);
+      const { space, tab, pane } = await createAgentSpace(runEnv, label);
+      spaces.set(tab, space);
+      return { tab, pane };
     },
     // The pane's shell gets the agent's own token before the agent starts, so
     // its notify_user/ask_user calls name it (herdr has no per-pane env).
@@ -1116,8 +1136,17 @@ function startAgentRegistry(runEnv) {
       await herdrJson(runEnv, ["pane", "send-keys", pane, "enter"], ROUTE_HERDR_MS);
     },
     readPane: async (pane) => paneText(await herdr(runEnv, ["pane", "read", pane, "--source", "recent", "--lines", "1000"], ROUTE_HERDR_MS)),
-    focusTab: (tab) => herdrJson(runEnv, ["tab", "focus", tab], ROUTE_HERDR_MS),
-    closeTab: (tab) => herdr(runEnv, ["tab", "close", tab], ROUTE_HERDR_MS),
+    async focusTab(tab) {
+      const space = spaces.get(tab);
+      if (space) await herdrJson(runEnv, ["workspace", "focus", space], ROUTE_HERDR_MS);
+      return herdrJson(runEnv, ["tab", "focus", tab], ROUTE_HERDR_MS);
+    },
+    async closeTab(tab) {
+      const space = spaces.get(tab);
+      if (!space) return herdr(runEnv, ["tab", "close", tab], ROUTE_HERDR_MS);
+      spaces.delete(tab);
+      return herdr(runEnv, ["workspace", "close", space], ROUTE_HERDR_MS);
+    },
   };
   const registry = createAgentRegistry({ ops, postEvent: postPluginEvent, log });
   let polling = false;
