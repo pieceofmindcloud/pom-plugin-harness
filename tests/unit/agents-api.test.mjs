@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   createAgentRegistry,
   discoverAgentTabs,
+  finishedOutput,
   mcpServerSource,
   outputSince,
   redactTokens,
@@ -226,6 +227,25 @@ test("stop_agent posts agent.stopped closed by a tool, with no notice", async ()
   assert.equal(events.at(-1).type, "agent.stopped");
   assert.equal(events.at(-1).payload.closed_by, "tool");
   assert.equal(events.at(-1).notify, undefined);
+});
+
+test("a finished turn carries the end of the agent's screen", async () => {
+  const { herdr, events, registry } = setup();
+  await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  herdr.ops.readPane = async () => "\n Último commit: ae3d9c2\n\n── ⠼ Working ──\n────────\n Ele adicionou closed_by aos eventos.\nHARNESS_AGENT_TOKEN=abc\n";
+  await registry.observe(new Map([["p1", "working"]]));
+  await registry.observe(new Map([["p1", "idle"]]));
+  assert.equal(events.at(-1).type, "agent.finished");
+  assert.equal(events.at(-1).payload.output, " Último commit: ae3d9c2\n── ⠼ Working ──\n Ele adicionou closed_by aos eventos.\nHARNESS_AGENT_TOKEN=[redacted]");
+});
+
+test("finishedOutput keeps the last lines within its size", () => {
+  const long = Array.from({ length: 100 }, (_, index) => `line ${index}`).join("\n");
+  const tail = finishedOutput(long).split("\n");
+  assert.equal(tail.length, 40);
+  assert.equal(tail.at(-1), "line 99");
+  assert.ok(finishedOutput("x".repeat(5000)).length <= 3000);
 });
 
 test("a finished turn notifies only when the agent did not call notify_user", async () => {

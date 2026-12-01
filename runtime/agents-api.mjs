@@ -44,6 +44,24 @@ export function agentLabel(kind, name, index) {
 }
 
 /** A pane's text with any agent token blanked (defense in depth: it is never typed). */
+/** Lines and characters of the pane an `agent.finished` carries as `output`. */
+const FINISHED_LINES = 40;
+const FINISHED_CHARS = 3000;
+
+/**
+ * The end of an agent's screen, for the event of a finished turn: so whoever
+ * started it learns the answer without a read_agent. Blank lines and the
+ * TUI's rules (lines of box drawing only) are left out, the token redacted.
+ */
+export function finishedOutput(text) {
+  const lines = redactTokens(text)
+    .split("\n")
+    .map((line) => line.replace(/\s+$/, ""))
+    .filter((line) => line.trim() && !/^[\s\u2500-\u257f\u2580-\u259f]+$/.test(line));
+  const tail = lines.slice(-FINISHED_LINES).join("\n");
+  return tail.length > FINISHED_CHARS ? tail.slice(-FINISHED_CHARS) : tail;
+}
+
 export function redactTokens(text) {
   return String(text ?? "").replace(/HARNESS_AGENT_TOKEN=\S+/g, "HARNESS_AGENT_TOKEN=[redacted]");
 }
@@ -373,7 +391,9 @@ export function createAgentRegistry({
           if (!agent.sawWorking) continue;
           agent.status = "idle";
           const notify = agent.notified ? undefined : { title: `${agent.name} finished`, level: "info" };
-          await send("agent.finished", agent, "the agent finished its turn", notify);
+          const screen = await Promise.resolve(ops.readPane(agent.pane)).catch(() => "");
+          const output = finishedOutput(screen);
+          await send("agent.finished", agent, "the agent finished its turn", notify, output ? { output } : undefined);
           agent.notified = false;
         } else if (state === "working") {
           agent.status = "working";
