@@ -199,8 +199,33 @@ test("an exit posts agent.finished", async () => {
   await registry.observe(new Map());
   assert.equal(events.length, 1);
   assert.equal(events[0].type, "agent.finished");
-  assert.deepEqual(events[0].payload, { agent: id, name: "pi-1", summary: "the agent exited" });
+  assert.deepEqual(events[0].payload, { agent: id, name: "pi-1", summary: "the agent exited", closed_by: "agent" });
   assert.ok(events[0].notify);
+});
+
+test("a tab the person closed in herdr says so", async () => {
+  const { herdr, events, registry } = setup();
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await registry.observe(new Map([["p1", "working"]]));
+  herdr.ops.paneInfo = async () => {
+    throw new Error("pane not found");
+  };
+  await registry.observe(new Map());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "agent.finished");
+  assert.equal(events[0].payload.agent, id);
+  assert.equal(events[0].payload.closed_by, "person");
+});
+
+test("stop_agent posts agent.stopped closed by a tool, with no notice", async () => {
+  const { events, registry } = setup();
+  const { id } = await registry.start({ kind: "pi", task: "x" });
+  await registry.whenStarted(id);
+  await registry.stop(id);
+  assert.equal(events.at(-1).type, "agent.stopped");
+  assert.equal(events.at(-1).payload.closed_by, "tool");
+  assert.equal(events.at(-1).notify, undefined);
 });
 
 test("a finished turn notifies only when the agent did not call notify_user", async () => {
@@ -554,7 +579,7 @@ test("a stopped start posts no agent.failed and stops before the agent starts", 
   for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
   assert.equal(herdr.calls.some((call) => call[0] === "startAgent"), false);
   assert.deepEqual(herdr.calls.at(-1), ["closeTab", "t6"]);
-  assert.equal(events.length, 0);
+  assert.deepEqual(events.map((event) => event.type), ["agent.stopped"]);
 });
 
 test("read_agent never shows an agent token", async () => {

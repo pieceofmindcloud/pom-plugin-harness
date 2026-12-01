@@ -179,8 +179,9 @@ export function createAgentRegistry({
     status: agent.status,
     ...(agent.startedAt && { started_at: agent.startedAt }),
   });
-  const send = async (type, agent, summary, notify) => {
-    const payload = { agent: agent.id, name: agent.name, summary };
+  // `extra` adds fields such as `closed_by` ("person", "agent" or "tool").
+  const send = async (type, agent, summary, notify, extra) => {
+    const payload = { agent: agent.id, name: agent.name, summary, ...extra };
     try {
       return await postEvent({ type, payload, ...(notify && { notify }) });
     } catch (error) {
@@ -325,6 +326,8 @@ export function createAgentRegistry({
         agent.closed = true;
         await ops.closeTab(agent.tab).catch((error) => log(`close tab ${agent.tab}: ${error.message}`));
       }
+      // Whoever called the tool already knows: an event, no notice.
+      await send("agent.stopped", agent, "stopped through the stop_agent tool", undefined, { closed_by: "tool" });
       return { status: "stopped", agent: agent.id };
     },
 
@@ -336,13 +339,22 @@ export function createAgentRegistry({
         const previous = agent.status;
         if (state === undefined) {
           if (!agent.seen) continue;
+          // A pane herdr no longer knows was closed in herdr by the person
+          // (stop_agent removes the agent before closing its tab); a pane
+          // still there lost its agent because the agent's process exited.
+          const pane = ops.paneInfo ? await Promise.resolve(ops.paneInfo(agent.pane)).catch(() => null) : undefined;
+          if (pane === null) {
+            agent.status = "exited";
+            await send("agent.finished", agent, "the person closed the agent's tab in herdr", { title: `${agent.name} closed`, level: "info" }, { closed_by: "person" });
+            continue;
+          }
           const code = await Promise.resolve(ops.exitCode?.(agent.pane)).catch(() => undefined);
           if (Number.isInteger(code) && code !== 0) {
             agent.status = "failed";
-            await send("agent.failed", agent, `the agent exited with code ${code}`, { title: `${agent.name} failed`, body: `exit code ${code}`, level: "error" });
+            await send("agent.failed", agent, `the agent exited with code ${code}`, { title: `${agent.name} failed`, body: `exit code ${code}`, level: "error" }, { closed_by: "agent" });
           } else {
             agent.status = "exited";
-            await send("agent.finished", agent, "the agent exited", { title: `${agent.name} exited`, level: "info" });
+            await send("agent.finished", agent, "the agent exited", { title: `${agent.name} exited`, level: "info" }, { closed_by: "agent" });
           }
           continue;
         }
