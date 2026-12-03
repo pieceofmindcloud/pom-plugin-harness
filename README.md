@@ -96,7 +96,7 @@ env -i HOME=$HOME PATH=/usr/bin:/bin \
 
 ## Known limitations
 
-- **pi and anything it runs have the POM user's permissions** on the node. Access goes through the POM's admin-only proxy, but there is no sandbox beyond that user account.
+- **pi and anything it runs live in the plugin's sandbox** on a node that enforces it (`release/manifest.json`): internet access, servers on loopback only, read and write in the plugin's home, the workspace and `/tmp` (`"tmp": true`, POM 2026-12-03 or later; for tools that write there whatever `TMPDIR` says). Without POM's extra layer (a Docker container, a restricted Ubuntu, macOS) that `/tmp` is the machine's shared one. Access to the screen goes through the POM's admin-only proxy.
 - **pi loads context files from parent folders** of its working folder (`AGENTS.md`, `CLAUDE.md`). With the plugin data under a user's home directory, that user's own files are included.
 - **Small contexts compact early or constantly.** The agents keep a fixed reserve for the reply and the summary (pi 16384 tokens, OpenCode 20000), so a deployment of a few tens of thousands of tokens leaves them little room.
 - **Agents taken from the machine run with the plugin's private home**, so they do not see the user's own logins, settings or history.
