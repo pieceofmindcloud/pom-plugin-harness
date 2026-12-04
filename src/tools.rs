@@ -66,6 +66,11 @@ pub fn route(
         }
         "open_herdr_tab" => ("POST", format!("/tools/agents/{}/focus", agent()?), None),
         "stop_agent" => ("DELETE", format!("/tools/agents/{}", agent()?), None),
+        "set_model" => (
+            "POST",
+            format!("/tools/agents/{}/model", agent()?),
+            Some(json!({"model": arguments["model"]})),
+        ),
         _ => return Err(format!("unknown tool: {name}")),
     })
 }
@@ -273,7 +278,7 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(include_str!("../release/manifest.json")).unwrap();
         let tools = manifest["tools"]["list"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             route(name, &json!({"agent": "pi-1", "text": "x"})).unwrap();
@@ -281,6 +286,18 @@ mod tests {
         }
         assert!(route("nope", &json!({})).is_err());
         assert!(route("stop_agent", &json!({})).is_err());
+        assert_eq!(
+            route(
+                "set_model",
+                &json!({"agent": "pi 1", "model": "m@deepseek"})
+            )
+            .unwrap(),
+            (
+                "POST",
+                "/tools/agents/pi%201/model".to_owned(),
+                Some(json!({"model": "m@deepseek"}))
+            )
+        );
     }
 
     #[test]

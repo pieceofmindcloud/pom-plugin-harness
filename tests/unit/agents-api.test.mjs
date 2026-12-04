@@ -655,3 +655,44 @@ test("discoverAgentTabs reads herdr's agent field as the kind", async () => {
   });
   assert.deepEqual(found.map(({ id, kind, name, status }) => ({ id, kind, name, status })), [{ id: "w5:p8", kind: "pi", name: "pi-1", status: "done" }]);
 });
+
+const POM_MODELS = [
+  { id: "Qwen3.8-Flash", contextWindow: 200000, maxTokens: 32768, vision: true },
+  { id: "deepseek-v4-pro@deepseek", vision: false },
+];
+
+test("start_agent with a model switches pi before the task", async () => {
+  const { herdr, registry } = setup({ models: () => POM_MODELS });
+  const { id } = await registry.start({ kind: "pi", task: "last commit?", model: "deepseek-v4-pro@deepseek" });
+  await registry.whenStarted(id);
+  assert.deepEqual(herdr.calls.filter(([op]) => op === "prompt"), [
+    ["prompt", "p1", "/model pom/deepseek-v4-pro@deepseek"],
+    ["prompt", "p1", "last commit?"],
+  ]);
+  await assert.rejects(registry.start({ kind: "pi", task: "x", model: "gpt-9@openai" }), /no model gpt-9@openai/);
+  await assert.rejects(registry.start({ kind: "opencode", task: "x", model: "Qwen3.8-Flash" }), /only a pi agent/);
+});
+
+test("set_model switches an idle pi agent and refuses a busy one", async () => {
+  const { herdr, registry } = setup({ models: () => POM_MODELS });
+  const { id } = await registry.start({ kind: "pi", task: "first" });
+  await registry.whenStarted(id);
+  await assert.rejects(registry.setModel(id, "Qwen3.8-Flash"), /is working/);
+  await registry.observe(new Map([["p1", "working"]]));
+  await registry.observe(new Map([["p1", "idle"]]));
+  assert.deepEqual(await registry.setModel(id, " Qwen3.8-Flash "), { status: "model_changed", agent: id, model: "Qwen3.8-Flash" });
+  assert.deepEqual(herdr.calls.at(-1), ["prompt", "p1", "/model pom/Qwen3.8-Flash"]);
+  await assert.rejects(registry.setModel(id, "nope"), (error) => error.status === 404);
+  await assert.rejects(registry.setModel(id, ""), (error) => error.status === 400);
+  const other = await registry.start({ kind: "opencode", task: "x" });
+  await registry.whenStarted(other.id);
+  await assert.rejects(registry.setModel(other.id, "Qwen3.8-Flash"), (error) => error.status === 409);
+});
+
+test("the model routes reach the registry", async () => {
+  const { registry } = setup({ models: () => POM_MODELS });
+  const url = (path) => new URL(path, "http://launcher.invalid");
+  await routeAgents(registry, "POST", url("/tools/agents"), { kind: "pi", task: "x" }, "plugin");
+  const busy = await routeAgents(registry, "POST", url("/tools/agents/pi-1/model"), { model: "Qwen3.8-Flash" }, "plugin");
+  assert.equal(busy.status, 409);
+});

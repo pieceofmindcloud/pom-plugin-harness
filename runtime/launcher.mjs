@@ -1084,7 +1084,7 @@ export function agentStates(listed) {
   return states;
 }
 
-function startAgentRegistry(runEnv) {
+function startAgentRegistry(runEnv, models) {
   // Token files a previous run left behind (a start it never finished).
   rmSync(agentEnvDir, { recursive: true, force: true });
   // The workspace of each agent tab the tools created, closed and focused with it.
@@ -1148,7 +1148,7 @@ function startAgentRegistry(runEnv) {
       return herdr(runEnv, ["workspace", "close", space], ROUTE_HERDR_MS);
     },
   };
-  const registry = createAgentRegistry({ ops, postEvent: postPluginEvent, log });
+  const registry = createAgentRegistry({ ops, postEvent: postPluginEvent, log, models });
   let polling = false;
   const timer = setInterval(async () => {
     if (polling) return;
@@ -1248,7 +1248,9 @@ async function main() {
     log(error.message);
   });
   await namePiTab(runEnv).catch((error) => log(error.message));
-  agentRegistry = startAgentRegistry(runEnv);
+  // The tools' set_model read the POM's models as they are now.
+  let currentModels = models;
+  agentRegistry = startAgentRegistry(runEnv, () => currentModels);
   const port = await startTerminalServer(runEnv);
   writeAgentToolsEndpoint(port);
   let agents;
@@ -1260,6 +1262,7 @@ async function main() {
     .catch((error) => log(`other agents unavailable: ${error.message}`));
   const goose = startGoose(runEnv, models);
   followPomModels(models, (next) => {
+    currentModels = next;
     agents?.modelsChanged(next);
     goose.modelsChanged(next);
   });

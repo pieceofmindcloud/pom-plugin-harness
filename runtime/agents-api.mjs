@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { PROVIDER } from "./agents.mjs";
 import { gooseProcessRunning } from "./goose.mjs";
 
 // Coding agents run on request (the plugin's MCP tools) and the tools those
@@ -157,6 +158,8 @@ export function createAgentRegistry({
   ops,
   postEvent,
   log = () => {},
+  /** The POM's models now (`parsePomModels` rows): what `set_model` accepts (`pom.list_models` shows them). */
+  models = () => [],
   askPollMs = ASK_POLL_MS,
   startDeadlineMs = START_DEADLINE_MS,
   newToken = () => randomBytes(32).toString("base64url"),
@@ -189,6 +192,19 @@ export function createAgentRegistry({
     const agent = agents.get(key) ?? externalAgents.get(key);
     if (!agent) throw new AgentError(404, `no agent ${id}`);
     return agent;
+  };
+  // A model the POM offers, by its exact id (`model@provider`, a deployment...).
+  const knownModel = (model) => {
+    if (typeof model !== "string" || !model.trim()) throw new AgentError(400, "model is required");
+    const id = model.trim();
+    if (!models().some((entry) => entry.id === id)) throw new AgentError(404, `the POM offers no model ${id}; see pom.list_models`);
+    return id;
+  };
+  // pi changes its model from the prompt (`/model <provider>/<id>`); OpenCode
+  // and Goose have no command a tool can type reliably.
+  const modelCommand = (kind, id) => {
+    if (kind !== "pi") throw new AgentError(409, `only a pi agent can change its model; ${kind} keeps the one it started with`);
+    return `/model ${PROVIDER}/${id}`;
   };
   const describe = (agent) => ({
     id: agent.id,
@@ -241,9 +257,10 @@ export function createAgentRegistry({
       }
     },
 
-    async start({ kind, task, name } = {}) {
+    async start({ kind, task, name, model } = {}) {
       if (!AGENT_KINDS.includes(kind)) throw new AgentError(400, `kind must be one of ${AGENT_KINDS.join(", ")}`);
       if (typeof task !== "string" || !task.trim()) throw new AgentError(400, "task is required");
+      const switchModel = model === undefined || model === null || model === "" ? undefined : modelCommand(kind, knownModel(model));
       counter += 1;
       const id = `${kind}-${counter}`;
       const label = agentLabel(kind, name, counter);
@@ -270,6 +287,10 @@ export function createAgentRegistry({
         if (await closeIfCancelled()) return;
         await ops.startAgent(kind, id, pane, agent.token);
         if (await closeIfCancelled()) return;
+        if (switchModel) {
+          await ops.prompt(pane, switchModel);
+          if (await closeIfCancelled()) return;
+        }
         await ops.prompt(pane, task);
         await closeIfCancelled();
       })();
@@ -313,6 +334,17 @@ export function createAgentRegistry({
       agent.notified = false;
       agent.sawWorking = false;
       return { status: "sent", agent: agent.id };
+    },
+
+    /** Switches a running pi agent to another POM model; it applies to its next turn. */
+    async setModel(id, model) {
+      const agent = get(id);
+      const command = modelCommand(agent.kind, knownModel(model));
+      if (agent.status === "exited" || agent.status === "failed" || agent.status === "starting") throw new AgentError(409, `agent ${agent.id} is ${agent.status}`);
+      // Typed while it works, the command would go into its queue of messages.
+      if (agent.status === "working") throw new AgentError(409, `agent ${agent.id} is working; change its model once it is idle`);
+      await ops.prompt(agent.pane, command);
+      return { status: "model_changed", agent: agent.id, model: model.trim() };
     },
 
     async read(id, since) {
@@ -483,7 +515,8 @@ export function createAgentRegistry({
  *
  * Plugin token: `GET/POST /tools/agents`, `POST /tools/agents/:id/message`,
  * `GET /tools/agents/:id/output?since=`, `POST /tools/agents/:id/focus`,
- * `DELETE /tools/agents/:id`, `POST /notifications/answer`.
+ * `DELETE /tools/agents/:id`, `POST /tools/agents/:id/model`,
+ * `POST /notifications/answer`.
  * Agent token (`caller` is the agent a per-pane token names, undefined for
  * the shared token): `POST /agent-tools/notify`, `POST /agent-tools/ask`,
  * `GET /agent-tools/answer?notice_id=`.
@@ -512,6 +545,7 @@ export async function routeAgents(registry, method, url, body, scope, caller) {
       return run(() => registry.read(id, since === null ? undefined : Number(since)));
     }
     if (action === "focus" && method === "POST") return run(() => registry.focus(id));
+    if (action === "model" && method === "POST") return run(() => registry.setModel(id, body?.model));
     return undefined;
   }
   if (scope === "agent" && parts[0] === "agent-tools") {

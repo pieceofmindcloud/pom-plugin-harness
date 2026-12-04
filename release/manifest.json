@@ -12,7 +12,7 @@
     "tmp": true
   },
   "tools": {
-    "summary": "Discover and control coding-agent tabs in the POM herdr workspace; start pi or opencode.",
+    "summary": "Discover and control coding-agent tabs in the POM herdr workspace; start pi or opencode and choose pi's POM model.",
     "list": [
       {
         "name": "list_agents",
@@ -24,7 +24,7 @@
       },
       {
         "name": "start_agent",
-        "description": "Start a coding agent (pi or opencode) in a new herdr tab of the POM workspace and give it a task. Returns its id; follow it with read_agent.",
+        "description": "Start a coding agent (pi or opencode) in a new herdr tab of the POM workspace and give it a task. Returns its id; follow it with read_agent. pi can start on any model from pom.list_models.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -42,6 +42,10 @@
             "name": {
               "type": "string",
               "description": "Tab label; defaults to <kind>-<n>"
+            },
+            "model": {
+              "type": "string",
+              "description": "pi only: a POM model id from pom.list_models to start on; defaults to pi's current model"
             }
           },
           "required": [
@@ -119,6 +123,27 @@
           },
           "required": [
             "agent"
+          ]
+        }
+      },
+      {
+        "name": "set_model",
+        "description": "Switch a running pi agent to another POM model from pom.list_models; it answers with that model from its next turn. Only for an idle pi agent: OpenCode and Goose keep the model they started with.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "The agent id from list_agents or start_agent"
+            },
+            "model": {
+              "type": "string",
+              "description": "A model id from pom.list_models"
+            }
+          },
+          "required": [
+            "agent",
+            "model"
           ]
         }
       }
