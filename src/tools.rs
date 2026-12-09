@@ -45,6 +45,13 @@ pub fn route(
             .map(encode_segment)
             .ok_or_else(|| "agent is required".to_owned())
     };
+    let command = || {
+        arguments["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(encode_segment)
+            .ok_or_else(|| "id is required".to_owned())
+    };
     Ok(match name {
         "list_agents" => ("GET", "/tools/agents".into(), None),
         "start_agent" => ("POST", "/tools/agents".into(), Some(arguments.clone())),
@@ -71,6 +78,19 @@ pub fn route(
             format!("/tools/agents/{}/model", agent()?),
             Some(json!({"model": arguments["model"]})),
         ),
+        "run_command" => ("POST", "/tools/commands".into(), Some(arguments.clone())),
+        "read_command" => {
+            let since = arguments["since"]
+                .as_u64()
+                .map(|since| format!("?since={since}"))
+                .unwrap_or_default();
+            (
+                "GET",
+                format!("/tools/commands/{}{since}", command()?),
+                None,
+            )
+        }
+        "stop_command" => ("DELETE", format!("/tools/commands/{}", command()?), None),
         _ => return Err(format!("unknown tool: {name}")),
     })
 }
@@ -278,10 +298,14 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(include_str!("../release/manifest.json")).unwrap();
         let tools = manifest["tools"]["list"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 10);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            route(name, &json!({"agent": "pi-1", "text": "x"})).unwrap();
+            route(
+                name,
+                &json!({"agent": "pi-1", "text": "x", "command": "ls", "id": "cmd-1"}),
+            )
+            .unwrap();
             assert!(tool["input_schema"].is_object());
         }
         assert!(route("nope", &json!({})).is_err());
@@ -297,6 +321,29 @@ mod tests {
                 "/tools/agents/pi%201/model".to_owned(),
                 Some(json!({"model": "m@deepseek"}))
             )
+        );
+        assert!(route("read_command", &json!({})).is_err());
+    }
+
+    #[test]
+    fn command_tools_map_to_the_command_routes() {
+        let (method, path, body) = route(
+            "run_command",
+            &json!({"command": "git status", "cwd": "pom"}),
+        )
+        .unwrap();
+        assert_eq!((method, path.as_str()), ("POST", "/tools/commands"));
+        assert_eq!(body.unwrap()["command"], "git status");
+        let (method, path, _) =
+            route("read_command", &json!({"id": "cmd-3", "since": 120})).unwrap();
+        assert_eq!(
+            (method, path.as_str()),
+            ("GET", "/tools/commands/cmd-3?since=120")
+        );
+        let (method, path, _) = route("stop_command", &json!({"id": "cmd/3"})).unwrap();
+        assert_eq!(
+            (method, path.as_str()),
+            ("DELETE", "/tools/commands/cmd%2F3")
         );
     }
 

@@ -92,7 +92,7 @@ test("start then read returns the pane output", async () => {
   assert.deepEqual(herdr.calls.slice(0, 2), [["createTab", "fixer"], ["startAgent", "pi", started.id, "p1"]]);
   herdr.panes.set("p1", "line one\nline two\n");
   const first = await registry.read(started.id);
-  assert.deepEqual(first, { status: "working", output: "line one\nline two", cursor: 2 });
+  assert.deepEqual(first, { status: "working", source: "screen", output: "line one\nline two", cursor: 2 });
   herdr.panes.set("p1", "line one\nline two\nline three\n");
   assert.equal((await registry.read(started.id, first.cursor)).output, "line three");
   assert.deepEqual(registry.list().agents.map((agent) => agent.id), [started.id]);
@@ -143,7 +143,7 @@ test("external tabs can be listed, read, messaged, focused and stopped", async (
   await registry.message("w1:p2", "look for a fix");
   assert.deepEqual(herdr.calls.at(-1), ["sendTabText", "p2", "look for a fix"]);
   herdr.panes.set("p1", "first line\nsecond line\n");
-  assert.deepEqual(await registry.read("w1:p1", 1), { status: "working", output: "second line", cursor: 2 });
+  assert.deepEqual(await registry.read("w1:p1", 1), { status: "working", source: "screen", output: "second line", cursor: 2 });
   await registry.focus("w1:p2");
   assert.deepEqual(herdr.calls.at(-1), ["focusTab", "t2"]);
   await registry.stop("w1:p2");

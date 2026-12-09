@@ -19,7 +19,7 @@ if [[ -x "$stage/bin/node" && ! -d "$stage/app/node_modules/yaml" ]]; then
   "$stage/bin/node" "$stage/npm/bin/npm-cli.js" install --prefix "$stage/app" --no-save --omit=dev --ignore-scripts --no-audit --no-fund yaml@2.8.1
 fi
 
-scripts=(launcher.mjs agents.mjs agents-api.mjs agent-setup.mjs goose.mjs browser-skill.md)
+scripts=(launcher.mjs agents.mjs agents-api.mjs commands.mjs transcript.mjs agent-setup.mjs goose.mjs browser-skill.md)
 excludes=()
 for name in "${scripts[@]}" agent-shim.mjs agents.json runtime.json; do excludes+=("--exclude=./$name"); done
 archive="$out/runtime-$platform.tar.gz"

@@ -353,8 +353,25 @@ export function createAgentRegistry({
         return { status: agent.status, output: agent.status === "exited" ? "the agent exited" : `the agent failed${agent.error ? `: ${agent.error}` : ""}`, cursor: Number.isInteger(since) ? since : 0 };
       }
       if (agent.status === "starting") return { status: "starting", output: "", cursor: 0 };
+      const cursor = since === undefined ? undefined : Number(since);
+      // pi's session file, when the agent reported it: the whole conversation
+      // in order, without the screen's redraws and scrollback.
+      if (agent.sessionFile && ops.readSession) {
+        const transcript = await ops.readSession(agent.sessionFile);
+        if (transcript !== undefined) return { status: agent.status, source: "session", ...outputSince(transcript, cursor) };
+      }
       const output = await ops.readPane(agent.pane);
-      return { status: agent.status, ...outputSince(output, since === undefined ? undefined : Number(since)) };
+      return { status: agent.status, source: "screen", ...outputSince(output, cursor) };
+    },
+
+    /** An agent's pi extension reports its session file (`POST /agent-tools/session`). */
+    setSession(caller, body) {
+      if (!caller) throw new AgentError(403, "only an agent started through the tools reports its session");
+      const file = body?.file;
+      if (typeof file !== "string" || !file) throw new AgentError(400, "file is required");
+      if (ops.sessionAllowed && !ops.sessionAllowed(file)) throw new AgentError(400, "not a session file of this harness");
+      caller.sessionFile = file;
+      return { ok: true };
     },
 
     async focus(id) {
@@ -519,7 +536,8 @@ export function createAgentRegistry({
  * `POST /notifications/answer`.
  * Agent token (`caller` is the agent a per-pane token names, undefined for
  * the shared token): `POST /agent-tools/notify`, `POST /agent-tools/ask`,
- * `GET /agent-tools/answer?notice_id=`.
+ * `GET /agent-tools/answer?notice_id=`, `POST /agent-tools/session {file}`
+ * (pi's session file, read by `read_agent` instead of the screen).
  */
 export async function routeAgents(registry, method, url, body, scope, caller) {
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
@@ -552,6 +570,7 @@ export async function routeAgents(registry, method, url, body, scope, caller) {
     if (parts[1] === "notify" && method === "POST") return run(() => registry.notifyFromAgent(caller, body ?? {}));
     if (parts[1] === "ask" && method === "POST") return run(() => registry.ask(caller, body ?? {}));
     if (parts[1] === "answer" && method === "GET") return run(() => registry.answer(caller, url.searchParams.get("notice_id")));
+    if (parts[1] === "session" && method === "POST") return run(() => registry.setSession(caller, body ?? {}));
   }
   return undefined;
 }
@@ -772,6 +791,13 @@ ${agentToolsClientSource(endpointFile)}
 ${pomMcpClientSource()}
 export default function (pi) {
 ${tools}
+  // An agent started through the tools tells the harness where its session
+  // file is, so read_agent reads the conversation instead of the screen.
+  pi.on?.("session_start", async (_event, ctx) => {
+    const file = ctx?.sessionManager?.getSessionFile?.();
+    if (!process.env.HARNESS_AGENT_TOKEN || !file) return;
+    try { await harnessCall("POST", "/agent-tools/session", { file }); } catch {}
+  });
   if (pomMcp.enabled) {
 ${pomTools}
     pi.on("input", async (event) => pomPluginMention(event));

@@ -12,7 +12,7 @@
     "tmp": true
   },
   "tools": {
-    "summary": "Discover and control coding-agent tabs in the POM herdr workspace; start pi or opencode and choose pi's POM model.",
+    "summary": "Discover and control coding-agent tabs in the POM herdr workspace; start pi or opencode and choose pi's POM model; run shell commands on this machine.",
     "list": [
       {
         "name": "list_agents",
@@ -76,7 +76,7 @@
       },
       {
         "name": "read_agent",
-        "description": "Read an agent's terminal output and status. Pass the cursor of the previous read as since to get only the lines after it.",
+        "description": "Read an agent's conversation and status. For an agent started with start_agent on pi it is the session itself, in order (source: session); otherwise the terminal screen (source: screen). Pass the cursor of the previous read as since to get only the lines after it.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -144,6 +144,68 @@
           "required": [
             "agent",
             "model"
+          ]
+        }
+      },
+      {
+        "name": "run_command",
+        "description": "Run a shell command (bash; PowerShell on Windows) on the machine the harness runs on, in the POM workspace or the given folder, and wait up to wait_s seconds (at most 7). Use it for quick work such as git status, git log, git show, a build or a test, instead of starting a coding agent. A command still running keeps going: read the rest with read_command. Several commands may run at once.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The command line"
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Folder to run in: absolute, or relative to the POM workspace (default: the workspace)"
+            },
+            "wait_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 7,
+              "description": "Seconds to wait for it to finish (default 5)"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      },
+      {
+        "name": "read_command",
+        "description": "Read the status, exit code and output of a command run_command started. Pass the cursor of the previous read as since to get only the output after it; more: true means more output is waiting.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "The command id from run_command"
+            },
+            "since": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      {
+        "name": "stop_command",
+        "description": "Stop a running command run_command started, with everything it started.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "The command id from run_command"
+            }
+          },
+          "required": [
+            "id"
           ]
         }
       }

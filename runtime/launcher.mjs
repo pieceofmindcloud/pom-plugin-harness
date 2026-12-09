@@ -39,6 +39,8 @@ import {
   preferredModel,
 } from "./agents.mjs";
 import { createAgentRegistry, discoverAgentTabs, mcpServerSource, tokenSetup, piExtensionSource, routeAgents, withHarnessMcp } from "./agents-api.mjs";
+import { createCommandRunner, routeCommands } from "./commands.mjs";
+import { insideSessions, readTranscript } from "./transcript.mjs";
 import { GOOSE_TAB, configureGoose, ensureGoose, gooseEnabled, installedPlugins, removeGooseCommand } from "./goose.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -83,6 +85,8 @@ const npmCli = join(here, "npm", "bin", "npm-cli.js");
 let server;
 let reported = false;
 let stopAgents = () => {};
+/** `run_command` and friends: shell commands on this machine, in the workspace by default. */
+let commandRunner;
 
 function log(message) {
   process.stderr.write(`harness: ${message}\n`);
@@ -103,6 +107,7 @@ function fail(error) {
 
 function shutdown(code = 0) {
   stopAgents();
+  commandRunner?.stopAll();
   if (server && server.exitCode === null) server.kill("SIGTERM");
   setTimeout(() => process.exit(code), 300).unref();
 }
@@ -679,7 +684,9 @@ function startTerminalServer(runEnv) {
         response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
         return;
       }
-      const reply = await routeAgents(agentRegistry, request.method, url, body, scope, paneAgent);
+      const reply = (scope === "plugin" && commandRunner && url.pathname.startsWith("/tools/commands")
+        ? await routeCommands(commandRunner, request.method, url, body)
+        : undefined) ?? await routeAgents(agentRegistry, request.method, url, body, scope, paneAgent);
       if (reply) {
         response.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.body));
         return;
@@ -1135,6 +1142,10 @@ function startAgentRegistry(runEnv, models) {
       await herdrJson(runEnv, ["pane", "send-text", pane, text], ROUTE_HERDR_MS);
       await herdrJson(runEnv, ["pane", "send-keys", pane, "enter"], ROUTE_HERDR_MS);
     },
+    // pi's session file, reported by its extension: only files under pi's
+    // own sessions folder are read.
+    sessionAllowed: (file) => insideSessions(file, join(home, ".pi", "agent", "sessions")),
+    readSession: async (file) => readTranscript(file),
     readPane: async (pane) => paneText(await herdr(runEnv, ["pane", "read", pane, "--source", "recent", "--lines", "1000"], ROUTE_HERDR_MS)),
     async focusTab(tab) {
       const space = spaces.get(tab);
@@ -1251,6 +1262,7 @@ async function main() {
   // The tools' set_model read the POM's models as they are now.
   let currentModels = models;
   agentRegistry = startAgentRegistry(runEnv, () => currentModels);
+  commandRunner = createCommandRunner({ workspace, env: runEnv, windows: isWindows, log });
   const port = await startTerminalServer(runEnv);
   writeAgentToolsEndpoint(port);
   let agents;
