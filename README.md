@@ -71,6 +71,8 @@ node --experimental-strip-types --test tests/unit/*.test.mjs # Node 22; Node 24 
 scripts/package.sh --platform macos-aarch64 --version 0.1.0 [--pi-version latest|<version>] [--herdr-version latest|v0.9.1]
 ```
 
+The POM panel's development rebuild reuses a compatible `build/runtime-<platform>` if available. Otherwise it downloads and verifies the runtime on the first rebuild and caches it in the writable prepare output, outside the read-only checkout. Subsequent rebuilds reuse those dependencies while packaging the current launcher scripts. The first rebuild needs access to Node.js releases, GitHub and npm.
+
 Build on the target platform: the npm install resolves native dependencies (`node-pty`, image tooling) for the machine it runs on. The packaged library is about 76 MB, and the unpacked runtime about 260 MB. On first start, pi downloads `fd` and `ripgrep` into its private agent directory, and OpenCode is downloaded if it is not available on the host, so the node needs internet access once.
 
 ## Shared workspace and plugin documentation
