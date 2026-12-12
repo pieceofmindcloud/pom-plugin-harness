@@ -84,6 +84,12 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: ui/package-lock.json
+      # scripts/fetch-runtime.sh unpacks the Windows Node.js .zip with `unzip`,
+      # which the Windows runner image no longer has.
+      - name: Install unzip
+        if: runner.os == 'Windows'
+        shell: bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
       - name: Build and package (official pi and herdr releases)
         shell: bash
         run: ./scripts/package.sh --platform "$PLATFORM" --version "${RELEASE_TAG#v}" --pi-version "$PI_VERSION" --herdr-version "$HERDR_VERSION"
