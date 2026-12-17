@@ -9,7 +9,8 @@
     "network": "internet",
     "listen": "loopback",
     "gpu": false,
-    "tmp": true
+    "tmp": true,
+    "mcp": true
   },
   "tools": {
     "summary": "Discover and control coding-agent tabs in the POM herdr workspace; start pi or opencode and choose pi's POM model; run shell commands on this machine.",
