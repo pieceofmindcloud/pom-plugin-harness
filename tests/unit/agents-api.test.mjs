@@ -696,3 +696,40 @@ test("the model routes reach the registry", async () => {
   const busy = await routeAgents(registry, "POST", url("/tools/agents/pi-1/model"), { model: "Qwen3.8-Flash" }, "plugin");
   assert.equal(busy.status, 409);
 });
+
+test("a discovered agent a tool messaged posts agent.finished when that turn ends", async () => {
+  const { herdr, events, registry } = setup();
+  const snapshot = (status) => registry.syncExternalAgents([{ id: "p7", name: "pi", kind: "pi", status, pane: "p7", tab: "t7" }]);
+  snapshot("idle");
+  // A turn the person started in the tab is not followed.
+  await registry.observe(new Map([["p7", "working"]]));
+  await registry.observe(new Map([["p7", "idle"]]));
+  assert.equal(events.length, 0);
+  await registry.message("p7", "status?");
+  assert.deepEqual(herdr.calls.at(-1), ["prompt", "p7", "status?"]);
+  // herdr may still report the previous idle right after the prompt.
+  snapshot("idle");
+  await registry.observe(new Map([["p7", "idle"]]));
+  snapshot("working");
+  await registry.observe(new Map([["p7", "working"]]));
+  assert.equal(events.length, 0);
+  snapshot("idle");
+  await registry.observe(new Map([["p7", "idle"]]));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "agent.finished");
+  assert.equal(events[0].payload.agent, "p7");
+  // The next turn is followed only if a tool asks again.
+  snapshot("idle");
+  await registry.observe(new Map([["p7", "working"]]));
+  await registry.observe(new Map([["p7", "idle"]]));
+  assert.equal(events.length, 1);
+});
+
+test("a discovered agent a tool messaged posts agent.needs_input", async () => {
+  const { events, registry } = setup();
+  registry.syncExternalAgents([{ id: "p7", name: "pi", kind: "pi", status: "idle", pane: "p7", tab: "t7" }]);
+  await registry.message("p7", "go");
+  await registry.observe(new Map([["p7", "blocked"]]));
+  assert.equal(events.at(-1).type, "agent.needs_input");
+  assert.equal(events.at(-1).payload.agent, "p7");
+});

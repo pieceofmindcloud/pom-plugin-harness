@@ -168,6 +168,12 @@ export function createAgentRegistry({
   const agents = new Map();
   /** Live agent tabs discovered in herdr, including tabs started outside these tools. */
   const externalAgents = new Map();
+  /**
+   * Discovered agents a tool sent a message to, followed until that turn
+   * ends: `observe` posts their `agent.*` events like a started agent's, so
+   * whoever sent the message (a phone, a Chat) hears the answer is ready.
+   */
+  const followed = new Map();
   /** notice_id -> { actions, agentId, droppedAt, answer?, waiters: Set<fn> } */
   const questions = new Map();
   /** caller id -> timestamps of its recent notify_user/ask_user calls */
@@ -247,6 +253,15 @@ export function createAgentRegistry({
       for (const record of records ?? []) {
         if (!record || typeof record.id !== "string" || !record.id || typeof record.pane !== "string" || !record.pane) continue;
         if (agents.has(record.id)) continue;
+        // A followed agent keeps the state `observe` tracks for its turn.
+        const kept = followed.get(record.id);
+        if (kept && kept.pane === record.pane) {
+          kept.name = String(record.name ?? kept.name);
+          kept.tab = record.tab;
+          externalAgents.set(record.id, kept);
+          continue;
+        }
+        if (kept) followed.delete(record.id);
         externalAgents.set(record.id, {
           ...record,
           external: true,
@@ -333,6 +348,10 @@ export function createAgentRegistry({
       agent.status = "working";
       agent.notified = false;
       agent.sawWorking = false;
+      if (agent.external) {
+        agent.seen = true;
+        followed.set(agent.id, agent);
+      }
       return { status: "sent", agent: agent.id };
     },
 
@@ -383,8 +402,10 @@ export function createAgentRegistry({
 
     async stop(id) {
       const agent = get(id);
-      if (agent.external) externalAgents.delete(agent.id);
-      else agents.delete(agent.id);
+      if (agent.external) {
+        externalAgents.delete(agent.id);
+        followed.delete(agent.id);
+      } else agents.delete(agent.id);
       agent.cancelled = true;
       // Still starting: close the tab if it exists already; the background
       // start also checks the flag at its next step.
@@ -400,8 +421,11 @@ export function createAgentRegistry({
 
     /** herdr's agent state per pane; a pane with no agent is missing from `states`. */
     async observe(states) {
-      for (const agent of [...agents.values()]) {
-        if (agent.status === "starting" || agent.status === "failed" || agent.status === "exited") continue;
+      for (const agent of [...agents.values(), ...followed.values()]) {
+        if (agent.status === "starting" || agent.status === "failed" || agent.status === "exited") {
+          followed.delete(agent.id);
+          continue;
+        }
         const state = states.get(agent.pane);
         const previous = agent.status;
         if (state === undefined) {
@@ -444,6 +468,8 @@ export function createAgentRegistry({
           const output = finishedOutput(screen);
           await send("agent.finished", agent, "the agent finished its turn", notify, output ? { output } : undefined);
           agent.notified = false;
+          // A discovered agent is followed for the turn a tool asked for only.
+          followed.delete(agent.id);
         } else if (state === "working") {
           agent.status = "working";
         } else if (SETTLED.has(state)) {
