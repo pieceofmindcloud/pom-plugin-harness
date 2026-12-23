@@ -58,6 +58,10 @@
   color: #f4b7bd;
 }
 
+.pb-agent-close {
+  margin-top: 0;
+}
+
 .pb-copy-prompt .pb-action {
   flex: 0 0 auto;
   padding: 5px 10px;

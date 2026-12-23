@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  atPowerShellPrompt,
   browserSkillForVersion,
   compareVersions,
   shouldSeedPi,
@@ -13,6 +14,7 @@ import {
   piTab,
   privateEnv,
   socketPath,
+  startByTyping,
   terminalSize,
   withDefaultModel,
   withPomProvider,
@@ -268,4 +270,55 @@ test("an existing herdr config gains the plugin's shell only when it names none"
   assert.equal(withDefaultShell("onboarding = false\n", "/bin/sh"), "onboarding = false\n\n[terminal]\ndefault_shell = \"/bin/sh\"\n");
   assert.equal(withDefaultShell('[terminal]\ndefault_shell = "pwsh.exe"\n', "x"), undefined, "a chosen shell is kept");
   assert.equal(withDefaultShell("[terminal]\n", ""), undefined);
+});
+
+test("an empty PowerShell prompt is told from a running program", () => {
+  assert.ok(atPowerShellPrompt("Windows PowerShell\r\n\r\nPS C:\\pom\\work> \r\n\r\n"));
+  assert.ok(atPowerShellPrompt("(venv) PS C:\\w>"));
+  assert.ok(!atPowerShellPrompt(""));
+  assert.ok(!atPowerShellPrompt("PS C:\\w> npm test"));
+  assert.ok(!atPowerShellPrompt("PS C:\\w> npm test\nrunning"));
+});
+
+/** A Windows pane on a fake clock: `screens` and `agents` advance one step per read. */
+function fakePane({ screens, agents, fresh = true }) {
+  let clock = 0;
+  const next = (list) => (list.length > 1 ? list.shift() : list[0]);
+  const calls = [];
+  return {
+    calls,
+    options: {
+      readPane: async () => next(screens),
+      run: async (pane, command) => calls.push(`run ${pane} ${command}`),
+      agentIn: async () => next(agents),
+      rename: async (pane, name) => { calls.push(`rename ${pane} ${name}`); throw new Error("agent_name_taken"); },
+      sleep: async (ms) => { clock += ms; },
+      now: () => clock,
+      kind: "opencode", pane: "w1:p2", name: "opencode", fresh,
+    },
+  };
+}
+
+test("on Windows an agent is typed at the prompt and followed until it is ready", async () => {
+  const idle = { agent_status: "idle" };
+  const pane = fakePane({ screens: ["", "PS C:\\w>"], agents: [undefined, { agent_status: "working" }, idle] });
+  await startByTyping(pane.options);
+  assert.deepEqual(pane.calls, ["run w1:p2 opencode", "rename w1:p2 opencode"]);
+});
+
+test("on Windows a program of the user's is never typed over", async () => {
+  const busy = fakePane({ screens: ["PS C:\\w> npm test"], agents: [undefined], fresh: false });
+  await assert.rejects(startByTyping(busy.options), /tab is busy/);
+  assert.deepEqual(busy.calls, []);
+  // A pane nobody used yet, with a customized prompt, is taken after the wait.
+  const custom = fakePane({ screens: ["~ >"], agents: [{ agent_status: "idle" }] });
+  await startByTyping(custom.options);
+  assert.equal(custom.calls[0], "run w1:p2 opencode");
+});
+
+test("on Windows an agent that never shows up, or asks something, is a failure", async () => {
+  const absent = fakePane({ screens: ["PS C:\\w>"], agents: [undefined] });
+  await assert.rejects(startByTyping(absent.options), /did not start/);
+  const blocked = fakePane({ screens: ["PS C:\\w>"], agents: [{ agent_status: "blocked" }] });
+  await assert.rejects(startByTyping(blocked.options), /waiting for an answer/);
 });

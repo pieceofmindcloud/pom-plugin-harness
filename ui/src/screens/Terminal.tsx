@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getPluginAsset, hostVersion, loader, onLoaderRetry, rpc, usePluginI18n } from "../host/runtime";
 import { useScreenReady } from "../host/ready";
 import { clipboardShortcut, copyTerminalText, osc52Text } from "../terminal/clipboard";
+import { dismissedFailure, dismissFailure, failureKey } from "../terminal/agent-notice";
 import { PROXY_PREFIX, resizeMessage, terminalUrl } from "../terminal/connection";
 
 /** `ui/runtime.json`: whether herdr and pi are up. The POM proxy knows where. */
@@ -13,7 +14,7 @@ type RuntimeStatus =
   | { status: "starting"; step?: "runtime" | "launch" }
   | { status: "installing"; step: "runtime" | "launch"; mode: "install" | "update"; progress: number }
   | { status: "error"; error: string };
-type AgentsStatus = { state: "installing" | "ready" | "error"; message?: string };
+type AgentsStatus = { state: "installing" | "ready" | "error"; message?: string; at?: number };
 type Phase =
   | { kind: "starting" }
   | { kind: "connecting" }
@@ -56,6 +57,7 @@ export function Terminal() {
   const terminalRef = useRef<XTerm | null>(null);
   const [pendingCopy, setPendingCopy] = useState<string | null>(null);
   const [agentsStatus, setAgentsStatus] = useState<AgentsStatus | null>(null);
+  const [closedNotice, setClosedNotice] = useState(dismissedFailure);
   const [phase, setPhase] = useState<Phase>({ kind: "starting" });
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
@@ -236,6 +238,14 @@ export function Terminal() {
     return () => { controller.abort(); clearTimeout(timer); };
   }, [phase.kind, attempt]);
 
+  const closeNotice = () => {
+    if (!agentsStatus) return;
+    setClosedNotice(dismissFailure(agentsStatus));
+    terminalRef.current?.focus();
+  };
+  const showAgentNotice = phase.kind === "connected" && agentsStatus !== null && agentsStatus.state !== "ready" &&
+    !(agentsStatus.state === "error" && failureKey(agentsStatus) === closedNotice);
+
   const retryCopy = () => {
     if (pendingCopy === null) return;
     void copyTerminalText(pendingCopy).then((copied) => {
@@ -275,10 +285,13 @@ export function Terminal() {
     <div className="pb-page">
       <div ref={host} className="pb-terminal" />
       {overlay}
-      {phase.kind === "connected" && agentsStatus && agentsStatus.state !== "ready" && (
+      {showAgentNotice && agentsStatus && (
         <div className={`pb-agent-progress${pendingCopy !== null ? " pb-agent-progress-stacked" : ""}`} role="status">
           <span>{t(agentsStatus.state === "error" ? "agentFailed" : "agentInstalling")}</span>
           {agentsStatus.state === "error" && agentsStatus.message && <span className="pb-agent-error">{agentsStatus.message}</span>}
+          {agentsStatus.state === "error" && (
+            <button type="button" className="pb-action pb-agent-close" onClick={closeNotice}>{t("dismiss")}</button>
+          )}
         </div>
       )}
       {pendingCopy !== null && (

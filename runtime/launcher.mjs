@@ -589,21 +589,79 @@ export function piTab(tabs, workspaceId) {
   return own.find((tab) => tab.label === "pi") ?? own.find((tab) => tab.number === 1) ?? null;
 }
 
+/** Whether a pane's visible text ends at an empty PowerShell prompt. */
+export function atPowerShellPrompt(text) {
+  const last = String(text ?? "").split(/\r?\n/).filter((line) => line.trim()).at(-1) ?? "";
+  return /^(\(.+\) )?PS [^>]*>\s*$/.test(last);
+}
+
+const PROMPT_WAIT_MS = 30_000;
+const AGENT_READY_MS = 60_000;
+/** How long an agent stays idle before it counts as ready: herdr's own settle delay. */
+const AGENT_SETTLE_MS = 3_000;
+
+/**
+ * Starts an agent in a Windows pane by typing its command. herdr's own
+ * `agent start` takes a pane there only when its shell has no child process,
+ * and the plugin's pane shell always has one: `pom-shell.cmd` (cmd.exe) runs
+ * PowerShell to put the private PATH back, so every start was refused as
+ * `agent_pane_busy`. The command is typed at an empty prompt; `fresh` says the
+ * pane was just created or restored, where a prompt the user customized is
+ * taken after the wait. Any other pane may be running something of the user's.
+ */
+export async function startByTyping({ readPane, run, agentIn, rename, sleep, now = Date.now, kind, pane, name, fresh }) {
+  const promptDeadline = now() + PROMPT_WAIT_MS;
+  while (!atPowerShellPrompt(await readPane(pane))) {
+    if (now() >= promptDeadline) {
+      if (fresh) break;
+      throw new Error(`the ${kind} tab is busy: close what runs in it, then run pom-agents to try again`);
+    }
+    await sleep(500);
+  }
+  await run(pane, kind);
+  const readyDeadline = now() + AGENT_READY_MS;
+  let idleSince;
+  for (;;) {
+    const agent = await agentIn(pane);
+    if (agent?.agent_status === "blocked") throw new Error(`${kind} is waiting for an answer in its tab`);
+    if (agent && ["idle", "done"].includes(agent.agent_status)) {
+      idleSince ??= now();
+      if (now() - idleSince >= AGENT_SETTLE_MS) break;
+    } else {
+      idleSince = undefined;
+    }
+    if (now() >= readyDeadline) throw new Error(`${kind} did not start in its tab within ${AGENT_READY_MS / 1000} s`);
+    await sleep(500);
+  }
+  // The name only labels the agent in herdr; one already taken is no failure.
+  await rename(pane, name).catch(() => {});
+}
+
 /**
  * `herdr agent start` in a pane. A pane just created or restored may still be
- * starting its shell (PowerShell on Windows is slow): wait for herdr to
- * recognize it before handing it the agent command.
+ * starting its shell: wait for herdr to recognize it before handing it the
+ * agent command. On Windows a refused pane goes to `startByTyping`.
  */
-async function startAgent(runEnv, kind, pane, name = kind) {
+async function startAgent(runEnv, kind, pane, name = kind, fresh = true) {
   for (let attempt = 0; ; attempt += 1) {
     try {
       await herdrJson(runEnv, ["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000"]);
       return;
     } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes("agent_pane_busy") || attempt >= 19) throw error;
+      if (!(error instanceof Error) || !error.message.includes("agent_pane_busy")) throw error;
+      if (isWindows) break;
+      if (attempt >= 19) throw error;
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
+  await startByTyping({
+    readPane: async (id) => paneText(await herdr(runEnv, ["pane", "read", id, "--source", "visible", "--format", "text"])),
+    run: (id, command) => herdr(runEnv, ["pane", "run", id, command]),
+    agentIn: async (id) => ((await herdrJson(runEnv, ["agent", "list"])).agents ?? []).find((agent) => agent.pane_id === id),
+    rename: (id, label) => herdrJson(runEnv, ["agent", "rename", id, label]),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    kind, pane, name, fresh,
+  });
 }
 
 // --- Terminal endpoint -------------------------------------------------------
@@ -793,8 +851,11 @@ async function namePiTab(runEnv) {
   if (piTab?.label === "1") await herdrJson(runEnv, ["tab", "rename", piTab.tab_id, "pi"]);
 }
 
-/** Ensure each chosen agent has a tab in the POM workspace; herdr restores existing tabs. */
-async function openAgentTabs(runEnv, kinds) {
+/**
+ * Ensure each chosen agent has a tab in the POM workspace; herdr restores
+ * existing tabs. `restored`: nobody used them since herdr brought them back.
+ */
+async function openAgentTabs(runEnv, kinds, restored) {
   const pom = await pomWorkspace(runEnv);
   if (!pom) return;
   const listed = await herdrJson(runEnv, ["tab", "list"]);
@@ -807,10 +868,10 @@ async function openAgentTabs(runEnv, kinds) {
     const tab = existing ?? { tab_id: created.tab };
     const pane = existing ? (panes.panes ?? []).find((item) => item.tab_id === tab.tab_id)?.pane_id : created.pane;
     if (!pane) throw new Error(`${agent.label} tab has no pane`);
-    if (!active.has(pane)) toStart.push({ agent, pane });
+    if (!active.has(pane)) toStart.push({ agent, pane, fresh: !existing || restored });
   }
-  await Promise.all(toStart.map(async ({ agent, pane }) => {
-    await startAgent(runEnv, agent.kind, pane);
+  await Promise.all(toStart.map(async ({ agent, pane, fresh }) => {
+    await startAgent(runEnv, agent.kind, pane, agent.kind, fresh);
     // Process detection alone says "idle" while OpenCode's first-run TUI
     // is still blank. Keep the setup notice until the app actually draws.
     if (agent.kind === "opencode") await herdr(runEnv, [
@@ -843,7 +904,8 @@ function writeSetupCommand() {
 }
 
 function writeAgentsStatus(savedAt, state, message) {
-  writeFileSync(agentsStatusPath, `${JSON.stringify({ savedAt, state, message })}\n`);
+  // `at` tells one failure from the next: the screen lets the user close each.
+  writeFileSync(agentsStatusPath, `${JSON.stringify({ savedAt, state, message, at: Date.now() })}\n`);
 }
 
 /**
@@ -888,6 +950,7 @@ async function startAgents(runEnv, models) {
   const apply = async () => {
     const saved = readJson(agentsChoicePath, undefined);
     if (!saved || saved.savedAt === applied) return;
+    const firstPass = applied === undefined;
     applied = saved.savedAt;
     const choice = normalizeChoice(saved, detected);
     const kinds = AGENTS.filter((agent) => choice.agents[agent.kind].enabled).map((agent) => agent.kind);
@@ -912,7 +975,7 @@ async function startAgents(runEnv, models) {
         await herdr(runEnv, ["integration", "install", kind]).catch((error) => log(error.message));
       }
       writeAgentsStatus(saved.savedAt, "installing", "Opening a tab for each agent...");
-      await openAgentTabs(runEnv, kinds);
+      await openAgentTabs(runEnv, kinds, firstPass);
       const labels = AGENTS.filter((agent) => kinds.includes(agent.kind)).map((agent) => agent.label);
       log(labels.length > 0 ? `${labels.join(", ")} ready` : "only pi chosen");
       writeAgentsStatus(saved.savedAt, "ready", labels.length > 0 ? `Ready: ${labels.join(", ")}.` : "Done.");
