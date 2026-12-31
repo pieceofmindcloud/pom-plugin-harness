@@ -8,6 +8,7 @@
 
 mod supervisor;
 mod tools;
+mod unpack;
 
 use supervisor::{note_plugins_changed, plugin_directory, Gateway, Status, Supervisor};
 

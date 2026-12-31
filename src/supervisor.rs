@@ -605,9 +605,7 @@ pub fn unpack_runtime(
         read: 0,
         report,
     }));
-    unpacker.set_preserve_permissions(true);
-    unpacker
-        .unpack(&partial)
+    crate::unpack::unpack(&mut unpacker, &partial)
         .map_err(|error| format!("unpack harness runtime: {error}"))?;
     fs::rename(&partial, &target).map_err(|error| format!("install harness runtime: {error}"))?;
     if let Ok(entries) = fs::read_dir(root) {
