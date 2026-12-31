@@ -46,6 +46,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      # The Windows runner image no longer has the `unzip` fetch-runtime.sh uses.
+      - name: Install unzip
+        shell: bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
       - name: Assemble the official Windows runtime
         shell: bash
         run: ./scripts/fetch-runtime.sh --platform windows-x86_64
